@@ -8,3 +8,7 @@ Teste de RAM para o TK2000 (Microdigital): 64K da base + expansão de 64K/128K. 
 - `MANUAL_MemTest_v1.01.md` / `.pdf` — manual de uso detalhado
 
 Validado no emulador (https://github.com/TabajaraLabs/tk2000); ainda não testado em hardware real: veja a seção 8 do manual.
+
+## Licença
+
+Conteúdo original sob **CC BY‑NC 4.0**: uso livre, inclusive em outros projetos, **desde que citada a origem (Tabajara Labs)** e **sem fins comerciais**. Detalhes em [`LICENCA.md`](LICENCA.md); texto legal em `LICENSE`. Material de terceiros mantém as licenças originais.
