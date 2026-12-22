@@ -2,12 +2,20 @@
 
 Teste de RAM para o TK2000 (Microdigital): 64K da base + expansão de 64K/128K. Mostra contador de erros, endereço, região (base ou bloco da expansão), mapa animado de 1K em 1K e bits defeituosos. Vem numa imagem TKDOS 3.3 bootável.
 
-- `memtest_v1.01.dsk` — disco TKDOS que boota direto no teste
-- `MEMTEST_v1.01.bin` — o executável (carregar em $4000)
-- `memtest_v1.01.s` — fonte comentado (ca65); `build_v1.01.sh` monta; `memtest_v1.01_listagem.lst` — listagem do montador
-- `MANUAL_MemTest_v1.01.md` / `.pdf` — manual de uso detalhado
+- `memtest_v1.03.dsk` e `memtest_v1.03.po` — o mesmo disco TKDOS, que boota direto no teste, nas duas ordens de setores (DOS 3.3 e ProDOS)
+- `MEMTEST_v1.03.bin` — o executável (carregar em $4000)
+- `memtest_v1.03.s` — fonte comentado (ca65); `build_v1.03.sh` monta; `memtest_v1.03_listagem.lst` — listagem do montador
+- `MANUAL_MemTest_v1.03.md` / `.pdf` — manual de uso detalhado
 
-Validado no emulador (https://github.com/TabajaraLabs/tk2000); ainda não testado em hardware real: veja a seção 8 do manual.
+Testado num TK2000 real de 64K (21/12/2026): passada completa da base sem erros. A parte da expansão de 64K/128K só foi validada no emulador (https://github.com/TabajaraLabs/tk2000): veja a seção 8 do manual.
+
+As versões anteriores ficam em `arquivo/`.
+
+## Novidades da v1.03
+
+- Com interface de disco ligada, não testa mais $C100-$C1FF. A interface responde nessa página mesmo com a RAM selecionada, e a v1.01 mostrava ali um erro falso.
+- Tecla **Q** para parar e para reiniciar: o TK2000 não tem ESC.
+- Contadores do menu com 6 dígitos, e versão, data e hora da montagem na tela.
 
 ## Licença
 
