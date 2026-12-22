@@ -1,0 +1,1950 @@
+ca65 V2.19 - Git 0264732
+Main file   : memtest_v1.04.s
+Current file: memtest_v1.04.s
+
+000000r 1               ; ============================================================================
+000000r 1               ;  TK2000 MemTest  v1.01
+000000r 1               ;  Teste da RAM do Microdigital TK2000 II: 64K "normais" + expansao de 64K/128K
+000000r 1               ;  (c) 2026 Tabajara Labs  -  https://github.com/TabajaraLabs/TK2000-MemTest
+000000r 1               ;
+000000r 1               ;  Montar com ca65 (cc65). Duas copias do motor sao geradas a partir deste
+000000r 1               ;  mesmo fonte (ROLE=0 -> copia A em $4000, ROLE=1 -> copia B em $6C00); a copia
+000000r 1               ;  A carrega a imagem da B dentro do proprio arquivo (veja "ESTRATEGIA" abaixo).
+000000r 1               ;
+000000r 1               ;  ESTRATEGIA
+000000r 1               ;  ----------
+000000r 1               ;  O programa roda da RAM que ele proprio testa. Para testar TODA a RAM, existem
+000000r 1               ;  duas copias identicas do motor ("A" e "B"), cada uma com 11K:
+000000r 1               ;     fase 1: a copia A testa tudo, menos os 11K onde ela mesma esta;
+000000r 1               ;     fase 2: a copia A copia o motor para a regiao B (testada na fase 1) e
+000000r 1               ;             pula para ela; a copia B testa os 11K da regiao A, depois
+000000r 1               ;             restaura a copia A e pula de volta.
+000000r 1               ;  Paginas do sistema (pagina zero, pilha, $0200-$07FF e a tela de texto em
+000000r 1               ;  $2000-$3FFF) sao testadas sem perder o conteudo: salva, testa, restaura.
+000000r 1               ; ============================================================================
+000000r 1                       .setcpu "6502"
+000000r 1               
+000000r 1               ; ---- parametros de montagem -------------------------------------------------
+000000r 1                       .ifndef ROLE
+000000r 1               ROLE    = 0
+000000r 1                       .endif
+000000r 1               A_BASE  = $4000                 ; copia A
+000000r 1               B_BASE  = $6C00
+000000r 1               RANGE   = $2C00
+000000r 1               SLOTOFF = $1400
+000000r 1               WSOFF   = $2800
+000000r 1               CODELEN = $1400
+000000r 1                       .if ROLE = 0
+000000r 1               ME      = A_BASE
+000000r 1               OTHER   = B_BASE
+000000r 1                       .else
+000000r 1               ME      = B_BASE
+000000r 1               OTHER   = A_BASE
+000000r 1                       .endif
+000000r 1               
+000000r 1               
+000000r 1               
+000000r 1               ; ---- ROM do TK2000 ------------------------------------------------------------
+000000r 1               COUT    = $FDED
+000000r 1               PRBYTE  = $FDDA
+000000r 1               KEYPOLL = $F043                 ; teste de tecla sem esperar: C=1 -> A = tecla
+000000r 1               HOME    = $FC58
+000000r 1               SETVID  = $FE93
+000000r 1               SETKBD  = $FE89
+000000r 1               RESETV  = $FFFC
+000000r 1               CH      = $24
+000000r 1               CV      = $25
+000000r 1               MAPROM  = $C05A                 ; $C100-$FFFF = ROM
+000000r 1               MAPRAM  = $C05B                 ; $C100-$FFFF = RAM
+000000r 1               ; ---- expansao ($C080-$C08F) -----------------------------------------------
+000000r 1               EXP_OFF = $C080                 ; memoria principal (ROM) para leitura e escrita
+000000r 1               EXP_A1  = $C081                 ; (A0=1) leitura da expansao; 2 acessos = escrita
+000000r 1               EXP_A2  = $C082                 ; leitura da expansao, sem escrita
+000000r 1               EXP_A3  = $C083                 ; leitura principal; 2 acessos = escrita
+000000r 1               EXP_B0  = $C088
+000000r 1               EXP_B1  = $C089
+000000r 1               EXP_B2  = $C08A
+000000r 1               EXP_B3  = $C08B
+000000r 1               
+000000r 1               K_ESC   = $9B
+000000r 1               K_SPACE = $A0
+000000r 1               
+000000r 1               ; ============================================================================
+000000r 1                       .segment "CODE"
+000000r 1               ; ---- pontos de entrada fixos (iguais nas duas copias) ----------------------
+000000r 1  4C rr rr     entry:  jmp cold                ; BASE+0 : partida a frio (BRUN)
+000003r 1  4C rr rr             jmp resume              ; BASE+3 : retomada apos a troca de copia
+000006r 1               
+000006r 1               ; ----------------------------------------------------------------------------
+000006r 1               ; Macros
+000006r 1               ; ----------------------------------------------------------------------------
+000006r 1                       .macro at col,row
+000006r 1                       ldx #col
+000006r 1                       ldy #row
+000006r 1                       jsr gotoxy
+000006r 1                       .endmacro
+000006r 1                       .macro msg label
+000006r 1                       ldx #<label
+000006r 1                       ldy #>label
+000006r 1                       jsr putsz
+000006r 1                       .endmacro
+000006r 1               
+000006r 1               ; ----------------------------------------------------------------------------
+000006r 1               ; Partida a frio
+000006r 1               ; ----------------------------------------------------------------------------
+000006r 1  78           cold:   sei
+000007r 1  D8                   cld
+000008r 1  A2 FF                ldx #$FF
+00000Ar 1  9A                   txs
+00000Br 1  AD 5A C0             lda MAPROM
+00000Er 1  AD 80 C0             lda EXP_OFF
+000011r 1  20 93 FE             jsr SETVID
+000014r 1  20 89 FE             jsr SETKBD
+000017r 1  A9 00                lda #0
+000019r 1  85 20                sta $20
+00001Br 1  85 22                sta $22
+00001Dr 1  A9 28                lda #40
+00001Fr 1  85 21                sta $21
+000021r 1  A9 18                lda #24
+000023r 1  85 23                sta $23
+000025r 1                       ; zera as variaveis (2 paginas a partir de "vars")
+000025r 1  A9 00                lda #0
+000027r 1  AA                   tax
+000028r 1  9D rr rr     @clr:   sta vars,x
+00002Br 1  9D rr rr             sta vars+256,x
+00002Er 1  E8                   inx
+00002Fr 1  D0 F7                bne @clr
+000031r 1  20 rr rr             jsr detect
+000034r 1  A9 03                lda #3
+000036r 1  8D rr rr             sta v_mode
+000039r 1  4C rr rr             jmp menu
+00003Cr 1               
+00003Cr 1               ; ----------------------------------------------------------------------------
+00003Cr 1               ; Retomada apos a troca de copia
+00003Cr 1               ; ----------------------------------------------------------------------------
+00003Cr 1  78           resume: sei
+00003Dr 1  AD rr rr             lda v_phase
+000040r 1  C9 02                cmp #2
+000042r 1  F0 03                beq @p2
+000044r 1  4C rr rr             jmp pass_end            ; fase 3: de volta na copia A
+000047r 1  20 rr rr     @p2:    jsr phase2_base
+00004Ar 1  A9 03                lda #3
+00004Cr 1  8D rr rr             sta v_phase
+00004Fr 1  4C rr rr             jmp handover            ; restaura a copia A e salta para ela
+000052r 1               
+000052r 1               ; ----------------------------------------------------------------------------
+000052r 1               ; Menu
+000052r 1               ; ----------------------------------------------------------------------------
+000052r 1  20 58 FC     menu:   jsr HOME
+000055r 1  A2 00 A0 00          at 0,0
+000059r 1  20 rr rr     
+00005Cr 1  A2 rr A0 rr          msg s_title
+000060r 1  20 rr rr     
+000063r 1  A2 00 A0 01          at 0,1
+000067r 1  20 rr rr     
+00006Ar 1  A2 rr A0 rr          msg s_sub
+00006Er 1  20 rr rr     
+000071r 1  A2 00 A0 03          at 0,3
+000075r 1  20 rr rr     
+000078r 1  A2 rr A0 rr          msg s_det
+00007Cr 1  20 rr rr     
+00007Fr 1                       ; resultado da deteccao
+00007Fr 1  AD rr rr             lda v_nblk
+000082r 1  D0 11                bne @has
+000084r 1  A2 00 A0 04          at 0,4
+000088r 1  20 rr rr     
+00008Br 1  A2 rr A0 rr          msg s_noexp
+00008Fr 1  20 rr rr     
+000092r 1  4C rr rr             jmp @opts
+000095r 1  A2 00 A0 04  @has:   at 0,4
+000099r 1  20 rr rr     
+00009Cr 1  A2 rr A0 rr          msg s_expf
+0000A0r 1  20 rr rr     
+0000A3r 1  AD rr rr             lda v_nblk
+0000A6r 1  18                   clc
+0000A7r 1  69 B0                adc #$B0                ; digito
+0000A9r 1  20 rr rr             jsr putc
+0000ACr 1  A2 rr A0 rr          msg s_blocos
+0000B0r 1  20 rr rr     
+0000B3r 1  AD rr rr             lda v_nblk
+0000B6r 1  C9 08                cmp #8
+0000B8r 1  F0 0A                beq @k128
+0000BAr 1  A2 rr A0 rr          msg s_64k
+0000BEr 1  20 rr rr     
+0000C1r 1  4C rr rr             jmp @chk
+0000C4r 1  A2 rr A0 rr  @k128:  msg s_128k
+0000C8r 1  20 rr rr     
+0000CBr 1  AD rr rr     @chk:   lda v_detmask
+0000CEr 1  CD rr rr             cmp v_present
+0000D1r 1  F0 14                beq @opts
+0000D3r 1  A2 00 A0 05          at 0,5
+0000D7r 1  20 rr rr     
+0000DAr 1  A2 rr A0 rr          msg s_warn
+0000DEr 1  20 rr rr     
+0000E1r 1  AD rr rr             lda v_detmask
+0000E4r 1  20 rr rr             jsr puthex
+0000E7r 1  A2 00 A0 07  @opts:  at 0,7
+0000EBr 1  20 rr rr     
+0000EEr 1  A2 rr A0 rr          msg s_o1
+0000F2r 1  20 rr rr     
+0000F5r 1  A2 00 A0 08          at 0,8
+0000F9r 1  20 rr rr     
+0000FCr 1  A2 rr A0 rr          msg s_o2
+000100r 1  20 rr rr     
+000103r 1  A2 00 A0 09          at 0,9
+000107r 1  20 rr rr     
+00010Ar 1  A2 rr A0 rr          msg s_o3
+00010Er 1  20 rr rr     
+000111r 1  A2 00 A0 0A          at 0,10
+000115r 1  20 rr rr     
+000118r 1  A2 rr A0 rr          msg s_o4
+00011Cr 1  20 rr rr     
+00011Fr 1  A2 00 A0 0C          at 0,12
+000123r 1  20 rr rr     
+000126r 1  A2 rr A0 rr          msg s_o5
+00012Ar 1  20 rr rr     
+00012Dr 1  20 rr rr             jsr card
+000130r 1  90 0E                bcc @semi
+000132r 1  A2 00 A0 0D          at 0,13
+000136r 1  20 rr rr     
+000139r 1  A2 rr A0 rr          msg s_card
+00013Dr 1  20 rr rr     
+000140r 1               @semi:
+000140r 1  AD rr rr             lda v_pass
+000143r 1  0D rr rr             ora v_pass+1
+000146r 1  F0 6A                beq @nores
+000148r 1  A2 00 A0 0F          at 0,15
+00014Cr 1  20 rr rr     
+00014Fr 1  A2 rr A0 rr          msg s_last
+000153r 1  20 rr rr     
+000156r 1  A2 00 A0 10          at 0,16
+00015Ar 1  20 rr rr     
+00015Dr 1  A2 rr A0 rr          msg s_lastp
+000161r 1  20 rr rr     
+000164r 1  A2 05                ldx #5
+000166r 1  AD rr rr             lda v_pass
+000169r 1  8D rr rr             sta v_dec
+00016Cr 1  AD rr rr             lda v_pass+1
+00016Fr 1  8D rr rr             sta v_dec+1
+000172r 1  A9 00                lda #0
+000174r 1  8D rr rr             sta v_dec+2
+000177r 1  20 rr rr             jsr printdec
+00017Ar 1  A2 00 A0 11          at 0,17
+00017Er 1  20 rr rr     
+000181r 1  A2 rr A0 rr          msg s_laste
+000185r 1  20 rr rr     
+000188r 1  AD rr rr             lda v_err
+00018Br 1  8D rr rr             sta v_dec
+00018Er 1  AD rr rr             lda v_err+1
+000191r 1  8D rr rr             sta v_dec+1
+000194r 1  AD rr rr             lda v_err+2
+000197r 1  8D rr rr             sta v_dec+2
+00019Ar 1  C9 0F                cmp #$0F                ; v1.03: 6 digitos; perto de 1 milhao para em 999999
+00019Cr 1  90 0F                bcc @cabe
+00019Er 1  A9 3F                lda #$3F
+0001A0r 1  8D rr rr             sta v_dec
+0001A3r 1  A9 42                lda #$42
+0001A5r 1  8D rr rr             sta v_dec+1
+0001A8r 1  A9 0F                lda #$0F
+0001AAr 1  8D rr rr             sta v_dec+2
+0001ADr 1  A2 05        @cabe:  ldx #5
+0001AFr 1  20 rr rr             jsr printdec
+0001B2r 1  A2 00 A0 16  @nores: at 0,22
+0001B6r 1  20 rr rr     
+0001B9r 1  A2 rr A0 rr          msg s_ver
+0001BDr 1  20 rr rr     
+0001C0r 1  A2 00 A0 17          at 0,23
+0001C4r 1  20 rr rr     
+0001C7r 1  A2 rr A0 rr          msg s_url
+0001CBr 1  20 rr rr     
+0001CEr 1  20 rr rr     @key:   jsr getkey
+0001D1r 1  C9 B1                cmp #$B1
+0001D3r 1  F0 17                beq @m1
+0001D5r 1  C9 B2                cmp #$B2
+0001D7r 1  F0 16                beq @m2
+0001D9r 1  C9 B3                cmp #$B3
+0001DBr 1  F0 15                beq @m3
+0001DDr 1  C9 C4                cmp #$C4                ; D
+0001DFr 1  F0 19                beq @md
+0001E1r 1  C9 D1                cmp #$D1                ; Q (o TK2000 nao tem a tecla ESC)
+0001E3r 1  F0 18                beq @reboot
+0001E5r 1  C9 9B                cmp #K_ESC              ; fica valendo para emuladores
+0001E7r 1  F0 14                beq @reboot
+0001E9r 1  4C rr rr             jmp @key
+0001ECr 1  A9 03        @m1:    lda #3
+0001EEr 1  2C                   .byte $2C               ; BIT abs (pula as proximas 2 instrucoes)
+0001EFr 1  A9 01        @m2:    lda #1
+0001F1r 1  2C                   .byte $2C
+0001F2r 1  A9 02        @m3:    lda #2
+0001F4r 1  8D rr rr             sta v_mode
+0001F7r 1  4C rr rr             jmp runtest
+0001FAr 1  4C rr rr     @md:    jmp diag
+0001FDr 1               @reboot:
+0001FDr 1  AD 5A C0             lda MAPROM
+000200r 1  AD 80 C0             lda EXP_OFF
+000203r 1  6C FC FF             jmp (RESETV)
+000206r 1               
+000206r 1               ; ----------------------------------------------------------------------------
+000206r 1               ; Inicia o teste
+000206r 1               ; ----------------------------------------------------------------------------
+000206r 1               runtest:
+000206r 1  A9 00                lda #0
+000208r 1  8D rr rr             sta v_stop
+00020Br 1  8D rr rr             sta v_pass
+00020Er 1  8D rr rr             sta v_pass+1
+000211r 1  8D rr rr             sta v_err
+000214r 1  8D rr rr             sta v_err+1
+000217r 1  8D rr rr             sta v_err+2
+00021Ar 1  8D rr rr             sta v_perr
+00021Dr 1  8D rr rr             sta v_perr+1
+000220r 1  8D rr rr             sta v_perr+2
+000223r 1  8D rr rr             sta v_hasprev
+000226r 1  8D rr rr             sta v_ediff
+000229r 1  8D rr rr             sta v_bdiff
+00022Cr 1  A2 1A                ldx #26
+00022Er 1  9D rr rr     @z:     sta v_rerr,x
+000231r 1  CA                   dex
+000232r 1  10 FA                bpl @z
+000234r 1  A2 08                ldx #8
+000236r 1  9D rr rr     @z2:    sta v_rdiff,x
+000239r 1  CA                   dex
+00023Ar 1  10 FA                bpl @z2
+00023Cr 1  A2 09                ldx #9
+00023Er 1  9D rr rr     @z3:    sta l0,x
+000241r 1  CA                   dex
+000242r 1  10 FA                bpl @z3
+000244r 1                       ; limita o modo ao que existe
+000244r 1  AD rr rr             lda v_nblk
+000247r 1  D0 0C                bne @ok
+000249r 1  AD rr rr             lda v_mode
+00024Cr 1  29 01                and #1
+00024Er 1  D0 02                bne @m
+000250r 1  A9 01                lda #1                  ; so expansao pedida, mas nao existe: testa a base
+000252r 1  8D rr rr     @m:     sta v_mode
+000255r 1  20 rr rr     @ok:    jsr ui_static
+000258r 1               pass_loop:
+000258r 1  20 rr rr             jsr pass_begin
+00025Br 1  A9 01                lda #1
+00025Dr 1  8D rr rr             sta v_phase
+000260r 1  AD rr rr             lda v_mode
+000263r 1  29 01                and #1
+000265r 1  F0 03                beq @noB
+000267r 1  20 rr rr             jsr phase1_base
+00026Ar 1  AD rr rr     @noB:   lda v_stop
+00026Dr 1  D0 21                bne @abort
+00026Fr 1  AD rr rr             lda v_mode
+000272r 1  29 02                and #2
+000274r 1  F0 03                beq @noE
+000276r 1  20 rr rr             jsr phase1_exp
+000279r 1  AD rr rr     @noE:   lda v_stop
+00027Cr 1  D0 12                bne @abort
+00027Er 1  AD rr rr             lda v_mode
+000281r 1  29 01                and #1
+000283r 1  F0 08                beq @end                ; sem base: nao ha fase 2
+000285r 1  A9 02                lda #2
+000287r 1  8D rr rr             sta v_phase
+00028Ar 1  4C rr rr             jmp handover            ; copia A -> B e salta para B
+00028Dr 1  4C rr rr     @end:   jmp pass_end
+000290r 1  4C rr rr     @abort: jmp menu
+000293r 1               
+000293r 1               ; ----------------------------------------------------------------------------
+000293r 1               ; Fim de uma passada (executa na copia A)
+000293r 1               ; ----------------------------------------------------------------------------
+000293r 1               pass_end:
+000293r 1  AD rr rr             lda v_passerr
+000296r 1  8D rr rr             sta v_perr
+000299r 1  AD rr rr             lda v_passerr+1
+00029Cr 1  8D rr rr             sta v_perr+1
+00029Fr 1  AD rr rr             lda v_passerr+2
+0002A2r 1  8D rr rr             sta v_perr+2
+0002A5r 1  A9 01                lda #1
+0002A7r 1  8D rr rr             sta v_hasprev
+0002AAr 1  EE rr rr             inc v_pass
+0002ADr 1  D0 03                bne @n
+0002AFr 1  EE rr rr             inc v_pass+1
+0002B2r 1  A9 01        @n:     lda #1
+0002B4r 1  8D rr rr             sta v_dirty
+0002B7r 1  20 rr rr             jsr ui_counts
+0002BAr 1  AD rr rr             lda v_stop
+0002BDr 1  F0 03                beq @go
+0002BFr 1  4C rr rr             jmp menu
+0002C2r 1  4C rr rr     @go:    jmp pass_loop
+0002C5r 1               
+0002C5r 1               pass_begin:
+0002C5r 1  A9 00                lda #0
+0002C7r 1  8D rr rr             sta v_passerr
+0002CAr 1  8D rr rr             sta v_passerr+1
+0002CDr 1  8D rr rr             sta v_passerr+2
+0002D0r 1                       ; zera o mapa
+0002D0r 1  A2 00                ldx #0
+0002D2r 1  A9 00                lda #0
+0002D4r 1  9D rr rr     @m:     sta v_map,x
+0002D7r 1  E8                   inx
+0002D8r 1  E0 C0                cpx #192
+0002DAr 1  D0 F8                bne @m
+0002DCr 1                       ; blocos ausentes: marca com '-'
+0002DCr 1  A2 00                ldx #0
+0002DEr 1  AD rr rr     @b:     lda v_present
+0002E1r 1  3D rr rr             and bitmask,x
+0002E4r 1  D0 1F                bne @pres
+0002E6r 1                       ; marca as 16 celulas do bloco x como ausentes (status 4)
+0002E6r 1  8A                   txa
+0002E7r 1  0A                   asl a
+0002E8r 1  0A                   asl a
+0002E9r 1  0A                   asl a
+0002EAr 1  0A                   asl a
+0002EBr 1  18                   clc
+0002ECr 1  69 40                adc #64
+0002EEr 1  A8                   tay
+0002EFr 1  A9 04                lda #4
+0002F1r 1  8D rr rr             sta u_t
+0002F4r 1  A9 10                lda #16
+0002F6r 1  8D rr rr             sta u_n
+0002F9r 1  AD rr rr     @a:     lda u_t
+0002FCr 1  99 rr rr             sta v_map,y
+0002FFr 1  C8                   iny
+000300r 1  CE rr rr             dec u_n
+000303r 1  D0 F4                bne @a
+000305r 1  E8           @pres:  inx
+000306r 1  E0 08                cpx #8
+000308r 1  D0 D4                bne @b
+00030Ar 1  20 rr rr             jsr ui_grid
+00030Dr 1  A9 01                lda #1
+00030Fr 1  8D rr rr             sta v_dirty
+000312r 1  20 rr rr             jsr ui_counts
+000315r 1  60                   rts
+000316r 1               
+000316r 1               ; ----------------------------------------------------------------------------
+000316r 1               ; Troca de copia: copia ME<->OTHER e salta para OTHER+3
+000316r 1               ;   ME+SLOT  -> OTHER        (imagem do outro motor)
+000316r 1               ;   ME       -> OTHER+SLOT   (imagem deste motor, para restaura-la depois)
+000316r 1               ;   ME+WS    -> OTHER+WS     (variaveis)
+000316r 1               ; ----------------------------------------------------------------------------
+000316r 1               handover:
+000316r 1  A9 54                lda #>(ME+SLOTOFF)
+000318r 1  A2 6C                ldx #>OTHER
+00031Ar 1  A0 14                ldy #>CODELEN
+00031Cr 1  20 rr rr             jsr copypages
+00031Fr 1  A9 40                lda #>ME
+000321r 1  A2 80                ldx #>(OTHER+SLOTOFF)
+000323r 1  A0 14                ldy #>CODELEN
+000325r 1  20 rr rr             jsr copypages
+000328r 1  A9 68                lda #>(ME+WSOFF)
+00032Ar 1  A2 94                ldx #>(OTHER+WSOFF)
+00032Cr 1  A0 04                ldy #4
+00032Er 1  20 rr rr             jsr copypages
+000331r 1  4C 03 6C             jmp OTHER+3
+000334r 1               
+000334r 1               ; A = pagina de origem, X = pagina de destino, Y = numero de paginas
+000334r 1               copypages:
+000334r 1  8D rr rr             sta cp_s+2
+000337r 1  8E rr rr             stx cp_d+2
+00033Ar 1  8C rr rr             sty u_n
+00033Dr 1  A0 00        cpy_pg:    ldy #0
+00033Fr 1  B9 00 00     cp_s:   lda $0000,y
+000342r 1  99 00 00     cp_d:   sta $0000,y
+000345r 1  C8                   iny
+000346r 1  D0 F7                bne cp_s
+000348r 1  EE rr rr             inc cp_s+2
+00034Br 1  EE rr rr             inc cp_d+2
+00034Er 1  CE rr rr             dec u_n
+000351r 1  D0 EA                bne cpy_pg
+000353r 1  60                   rts
+000354r 1               
+000354r 1               ; ----------------------------------------------------------------------------
+000354r 1               ; Fases
+000354r 1               ; ----------------------------------------------------------------------------
+000354r 1               ; celulas da base (1K cada): 0-15 $0000-$3FFF, 16-25 regiao A, 26-35 regiao B,
+000354r 1               ; 36-63 resto.  Tipos: S (salva/restaura) = celulas 0,1 e 8-15.
+000354r 1               phase1_base:
+000354r 1  A2 00                ldx #0
+000356r 1  8E rr rr     @lp:    stx c_g
+000359r 1  E0 10                cpx #16
+00035Br 1  90 04                bcc @do
+00035Dr 1  E0 1B                cpx #27
+00035Fr 1  90 08                bcc @skip               ; 16..26 = regiao A (fase 2)
+000361r 1  20 rr rr     @do:    jsr base_cell
+000364r 1  AD rr rr             lda v_stop
+000367r 1  D0 08                bne @ret
+000369r 1  AE rr rr     @skip:  ldx c_g
+00036Cr 1  E8                   inx
+00036Dr 1  E0 40                cpx #64
+00036Fr 1  D0 E5                bne @lp
+000371r 1  60           @ret:   rts
+000372r 1               
+000372r 1               phase2_base:
+000372r 1  A2 10                ldx #16
+000374r 1  8E rr rr     @lp:    stx c_g
+000377r 1  20 rr rr             jsr base_cell
+00037Ar 1  AD rr rr             lda v_stop
+00037Dr 1  D0 08                bne @ret
+00037Fr 1  AE rr rr             ldx c_g
+000382r 1  E8                   inx
+000383r 1  E0 1B                cpx #27
+000385r 1  D0 ED                bne @lp
+000387r 1  60           @ret:   rts
+000388r 1               
+000388r 1               ; testa a celula c_g da base
+000388r 1               base_cell:
+000388r 1  AD rr rr             lda c_g
+00038Br 1  0A                   asl a
+00038Cr 1  0A                   asl a
+00038Dr 1  8D rr rr             sta c_page              ; pagina inicial = g*4
+000390r 1  A9 04                lda #4
+000392r 1  8D rr rr             sta c_np
+000395r 1  A9 00                lda #0
+000397r 1  8D rr rr             sta c_reg
+00039Ar 1  8D rr rr             sta c_exp
+00039Dr 1  8D rr rr             sta c_mapram
+0003A0r 1  8D rr rr             sta c_kind
+0003A3r 1  AD rr rr             lda c_g
+0003A6r 1  C9 02                cmp #2
+0003A8r 1  90 08                bcc @s
+0003AAr 1  C9 08                cmp #8
+0003ACr 1  90 09                bcc @d
+0003AEr 1  C9 10                cmp #16
+0003B0r 1  B0 05                bcs @d
+0003B2r 1  A9 01        @s:     lda #1
+0003B4r 1  8D rr rr             sta c_kind
+0003B7r 1  AD rr rr     @d:     lda c_g
+0003BAr 1  C9 30                cmp #48
+0003BCr 1  90 21                bcc @go
+0003BEr 1  A9 01                lda #1
+0003C0r 1  8D rr rr             sta c_mapram            ; $C000-$FFFF: RAM no lugar da ROM
+0003C3r 1  AD rr rr             lda c_g
+0003C6r 1  C9 30                cmp #48
+0003C8r 1  D0 15                bne @go
+0003CAr 1  A9 C1                lda #$C1                ; a pagina $C0 e' I/O
+0003CCr 1  8D rr rr             sta c_page
+0003CFr 1  A9 03                lda #3
+0003D1r 1  8D rr rr             sta c_np
+0003D4r 1  20 rr rr             jsr card                ; v1.02: interface de disco ligada?
+0003D7r 1  90 06                bcc @go
+0003D9r 1  EE rr rr             inc c_page              ; sim: comeca em $C200
+0003DCr 1  CE rr rr             dec c_np
+0003DFr 1  4C rr rr     @go:    jmp chunk
+0003E2r 1               
+0003E2r 1               ; v1.02: C = 1 se ha interface de disco (PROM do Disk II em $C100). O EXTC do P2 so decodifica o endereco: a PROM responde
+0003E2r 1               ; em $C100-$C1FF mesmo com a RAM ligada por $C05B, e o EXTM desliga a RAM. Essa pagina nao pode ser testada com ela ligada.
+0003E2r 1  AD 01 C1     card:   lda $C101
+0003E5r 1  C9 20                cmp #$20
+0003E7r 1  D0 0E                bne @nao
+0003E9r 1  AD 03 C1             lda $C103
+0003ECr 1  D0 09                bne @nao
+0003EEr 1  AD 05 C1             lda $C105
+0003F1r 1  C9 03                cmp #$03
+0003F3r 1  D0 02                bne @nao
+0003F5r 1  38                   sec
+0003F6r 1  60                   rts
+0003F7r 1  18           @nao:   clc
+0003F8r 1  60                   rts
+0003F9r 1               
+0003F9r 1               phase1_exp:
+0003F9r 1  A9 00                lda #0
+0003FBr 1  8D rr rr             sta c_blk
+0003FEr 1  AE rr rr     @blk:   ldx c_blk
+000401r 1  AD rr rr             lda v_present
+000404r 1  3D rr rr             and bitmask,x
+000407r 1  F0 17                beq @next
+000409r 1  A9 00                lda #0
+00040Br 1  8D rr rr             sta c_cell
+00040Er 1  20 rr rr     @cel:   jsr exp_cell
+000411r 1  AD rr rr             lda v_stop
+000414r 1  D0 14                bne @ret
+000416r 1  EE rr rr             inc c_cell
+000419r 1  AD rr rr             lda c_cell
+00041Cr 1  C9 10                cmp #16
+00041Er 1  D0 EE                bne @cel
+000420r 1  EE rr rr     @next:  inc c_blk
+000423r 1  AD rr rr             lda c_blk
+000426r 1  C9 08                cmp #8
+000428r 1  D0 D4                bne @blk
+00042Ar 1  60           @ret:   rts
+00042Br 1               
+00042Br 1               ; testa a celula c_cell do bloco c_blk
+00042Br 1               exp_cell:
+00042Br 1  AD rr rr             lda c_blk
+00042Er 1  0A                   asl a
+00042Fr 1  0A                   asl a
+000430r 1  0A                   asl a
+000431r 1  0A                   asl a
+000432r 1  18                   clc
+000433r 1  6D rr rr             adc c_cell
+000436r 1  69 40                adc #64
+000438r 1  8D rr rr             sta c_g
+00043Br 1  AD rr rr             lda c_blk
+00043Er 1  18                   clc
+00043Fr 1  69 01                adc #1
+000441r 1  8D rr rr             sta c_reg
+000444r 1  A9 04                lda #4
+000446r 1  8D rr rr             sta c_np
+000449r 1  A9 00                lda #0
+00044Br 1  8D rr rr             sta c_kind
+00044Er 1  8D rr rr             sta c_mapram
+000451r 1  A9 01                lda #1
+000453r 1  8D rr rr             sta c_exp
+000456r 1  AD rr rr             lda c_cell
+000459r 1  C9 04                cmp #4
+00045Br 1  B0 13                bcs @notA
+00045Dr 1                       ; banco A, paginas $D0-$DF
+00045Dr 1  A9 00                lda #0
+00045Fr 1  8D rr rr             sta c_bank
+000462r 1  AD rr rr             lda c_cell
+000465r 1  0A                   asl a
+000466r 1  0A                   asl a
+000467r 1  18                   clc
+000468r 1  69 D0                adc #$D0
+00046Ar 1  8D rr rr             sta c_page
+00046Dr 1  4C rr rr             jmp chunk
+000470r 1  C9 08        @notA:  cmp #8
+000472r 1  B0 16                bcs @up
+000474r 1  A9 01                lda #1
+000476r 1  8D rr rr             sta c_bank
+000479r 1  AD rr rr             lda c_cell
+00047Cr 1  38                   sec
+00047Dr 1  E9 04                sbc #4
+00047Fr 1  0A                   asl a
+000480r 1  0A                   asl a
+000481r 1  18                   clc
+000482r 1  69 D0                adc #$D0
+000484r 1  8D rr rr             sta c_page
+000487r 1  4C rr rr             jmp chunk
+00048Ar 1  A9 00        @up:    lda #0
+00048Cr 1  8D rr rr             sta c_bank
+00048Fr 1  AD rr rr             lda c_cell
+000492r 1  38                   sec
+000493r 1  E9 08                sbc #8
+000495r 1  0A                   asl a
+000496r 1  0A                   asl a
+000497r 1  18                   clc
+000498r 1  69 E0                adc #$E0
+00049Ar 1  8D rr rr             sta c_page
+00049Dr 1  4C rr rr             jmp chunk
+0004A0r 1               
+0004A0r 1               ; ----------------------------------------------------------------------------
+0004A0r 1               ; chunk: testa c_np paginas a partir de c_page
+0004A0r 1               ; ----------------------------------------------------------------------------
+0004A0r 1  20 rr rr     chunk:  jsr ui_chunk_begin
+0004A3r 1  A9 00                lda #0
+0004A5r 1  8D rr rr             sta c_bad
+0004A8r 1  AD rr rr             lda c_np
+0004ABr 1  8D rr rr             sta c_cnt
+0004AEr 1  AD rr rr             lda c_page
+0004B1r 1  8D rr rr             sta c_p
+0004B4r 1  AD rr rr             lda c_exp
+0004B7r 1  F0 03                beq @noexp
+0004B9r 1  20 rr rr             jsr exp_enter
+0004BCr 1  AD rr rr     @noexp: lda c_mapram
+0004BFr 1  F0 03                beq @nomap
+0004C1r 1  AD 5B C0             lda MAPRAM
+0004C4r 1               @nomap:
+0004C4r 1  AD rr rr     @lp:    lda c_p
+0004C7r 1  AE rr rr             ldx c_kind
+0004CAr 1  20 rr rr             jsr testpage
+0004CDr 1  20 rr rr             jsr acct_page
+0004D0r 1  EE rr rr             inc c_p
+0004D3r 1  CE rr rr             dec c_cnt
+0004D6r 1  D0 EC                bne @lp
+0004D8r 1  AD rr rr             lda c_mapram
+0004DBr 1  F0 03                beq @nom2
+0004DDr 1  AD 5A C0             lda MAPROM
+0004E0r 1  AD rr rr     @nom2:  lda c_exp
+0004E3r 1  F0 03                beq @noe2
+0004E5r 1  AD 80 C0             lda EXP_OFF
+0004E8r 1  20 rr rr     @noe2:  jsr ui_chunk_end
+0004EBr 1  20 rr rr             jsr poll_keys
+0004EEr 1  60                   rts
+0004EFr 1               
+0004EFr 1               ; seleciona bloco c_blk e modo leitura+escrita no banco c_bank
+0004EFr 1               exp_enter:
+0004EFr 1  AE rr rr             ldx c_blk
+0004F2r 1  20 rr rr             jsr exp_select
+0004F5r 1  AD rr rr             lda c_bank
+0004F8r 1  D0 0A                bne exp_rw_b
+0004FAr 1               exp_rw_a:
+0004FAr 1  AD 80 C0             lda EXP_OFF             ; A0=0 -> zera o "acesso anterior"
+0004FDr 1  AD 81 C0             lda EXP_A1
+000500r 1  AD 81 C0             lda EXP_A1              ; 2o acesso com A0=1 -> escrita liberada
+000503r 1  60                   rts
+000504r 1               exp_rw_b:
+000504r 1  AD 88 C0             lda EXP_B0
+000507r 1  AD 89 C0             lda EXP_B1
+00050Ar 1  AD 89 C0             lda EXP_B1
+00050Dr 1  60                   rts
+00050Er 1               ; X = bloco (0-7): acessa $C084+x (blocos 0-3) ou $C08C+(x-4) (blocos 4-7)
+00050Er 1               exp_select:
+00050Er 1  BD rr rr             lda blksel,x
+000511r 1  8D rr rr             sta @es+1
+000514r 1  AD 84 C0     @es:    lda $C084
+000517r 1  60                   rts
+000518r 1               
+000518r 1               ; ----------------------------------------------------------------------------
+000518r 1               ; acct_page: soma os erros da pagina testada
+000518r 1               ; ----------------------------------------------------------------------------
+000518r 1               acct_page:
+000518r 1  AD rr rr             lda tp_cnt
+00051Br 1  0D rr rr             ora tp_cnt+1
+00051Er 1  D0 01                bne @err
+000520r 1  60                   rts
+000521r 1  A9 01        @err:   lda #1
+000523r 1  8D rr rr             sta c_bad
+000526r 1  8D rr rr             sta v_dirty
+000529r 1  18                   clc
+00052Ar 1  AD rr rr             lda v_err
+00052Dr 1  6D rr rr             adc tp_cnt
+000530r 1  8D rr rr             sta v_err
+000533r 1  AD rr rr             lda v_err+1
+000536r 1  6D rr rr             adc tp_cnt+1
+000539r 1  8D rr rr             sta v_err+1
+00053Cr 1  AD rr rr             lda v_err+2
+00053Fr 1  69 00                adc #0
+000541r 1  8D rr rr             sta v_err+2
+000544r 1  18                   clc
+000545r 1  AD rr rr             lda v_passerr
+000548r 1  6D rr rr             adc tp_cnt
+00054Br 1  8D rr rr             sta v_passerr
+00054Er 1  AD rr rr             lda v_passerr+1
+000551r 1  6D rr rr             adc tp_cnt+1
+000554r 1  8D rr rr             sta v_passerr+1
+000557r 1  AD rr rr             lda v_passerr+2
+00055Ar 1  69 00                adc #0
+00055Cr 1  8D rr rr             sta v_passerr+2
+00055Fr 1                       ; erros da regiao
+00055Fr 1  AD rr rr             lda c_reg
+000562r 1  0A                   asl a
+000563r 1  18                   clc
+000564r 1  6D rr rr             adc c_reg
+000567r 1  AA                   tax
+000568r 1  18                   clc
+000569r 1  BD rr rr             lda v_rerr,x
+00056Cr 1  6D rr rr             adc tp_cnt
+00056Fr 1  9D rr rr             sta v_rerr,x
+000572r 1  BD rr rr             lda v_rerr+1,x
+000575r 1  6D rr rr             adc tp_cnt+1
+000578r 1  9D rr rr             sta v_rerr+1,x
+00057Br 1  BD rr rr             lda v_rerr+2,x
+00057Er 1  69 00                adc #0
+000580r 1  9D rr rr             sta v_rerr+2,x
+000583r 1  AE rr rr             ldx c_reg
+000586r 1  BD rr rr             lda v_rdiff,x
+000589r 1  0D rr rr             ora tp_diff
+00058Cr 1  9D rr rr             sta v_rdiff,x
+00058Fr 1                       ; bits (base / expansao)
+00058Fr 1  AD rr rr             lda c_reg
+000592r 1  D0 0C                bne @e
+000594r 1  AD rr rr             lda v_bdiff
+000597r 1  0D rr rr             ora tp_diff
+00059Ar 1  8D rr rr             sta v_bdiff
+00059Dr 1  4C rr rr             jmp @lg
+0005A0r 1  AD rr rr     @e:     lda v_ediff
+0005A3r 1  0D rr rr             ora tp_diff
+0005A6r 1  8D rr rr             sta v_ediff
+0005A9r 1               @lg:    ; log: l1 = l0; l0 = novo
+0005A9r 1  A2 04                ldx #4
+0005ABr 1  BD rr rr     @sh:    lda l0,x
+0005AEr 1  9D rr rr             sta l1,x
+0005B1r 1  CA                   dex
+0005B2r 1  10 F7                bpl @sh
+0005B4r 1  AD rr rr             lda tp_idx
+0005B7r 1  8D rr rr             sta l0
+0005BAr 1  AD rr rr             lda c_p
+0005BDr 1  8D rr rr             sta l0+1
+0005C0r 1  AD rr rr             lda tp_fex
+0005C3r 1  8D rr rr             sta l0+2
+0005C6r 1  AD rr rr             lda tp_fgot
+0005C9r 1  8D rr rr             sta l0+3
+0005CCr 1  AD rr rr             lda c_reg
+0005CFr 1  8D rr rr             sta l0+4
+0005D2r 1  AD rr rr             lda v_haserr
+0005D5r 1  C9 02                cmp #2
+0005D7r 1  B0 03                bcs @lgd
+0005D9r 1  EE rr rr             inc v_haserr
+0005DCr 1  60           @lgd:   rts
+0005DDr 1               
+0005DDr 1               ; ----------------------------------------------------------------------------
+0005DDr 1               ; Teste de uma pagina (256 bytes)
+0005DDr 1               ;   entrada: A = pagina, X = tipo (0 = destrutivo, 1 = salva/restaura)
+0005DDr 1               ;   NAO usa pilha nem pagina zero (pode testar as paginas 0 e 1).
+0005DDr 1               ;   saida: tp_cnt (erros), tp_idx/tp_fex/tp_fgot (1o erro), tp_diff (bits)
+0005DDr 1               ; ----------------------------------------------------------------------------
+0005DDr 1                       .macro tp_err back
+0005DDr 1                       .local @a, @b
+0005DDr 1                       sta tp_got
+0005DDr 1                       inc tp_cnt
+0005DDr 1                       bne @a
+0005DDr 1                       inc tp_cnt+1
+0005DDr 1               @a:     lda tp_flag
+0005DDr 1                       bne @b
+0005DDr 1                       inc tp_flag
+0005DDr 1                       sty tp_idx
+0005DDr 1                       lda tp_got
+0005DDr 1                       sta tp_fgot
+0005DDr 1                       lda tp_ex
+0005DDr 1                       sta tp_fex
+0005DDr 1               @b:     lda tp_got
+0005DDr 1                       eor tp_ex
+0005DDr 1                       ora tp_diff
+0005DDr 1                       sta tp_diff
+0005DDr 1                       jmp back
+0005DDr 1                       .endmacro
+0005DDr 1               
+0005DDr 1               testpage:
+0005DDr 1  8D rr rr             sta tp_page
+0005E0r 1  8E rr rr             stx tp_kind
+0005E3r 1  8D rr rr             sta p_sv+2
+0005E6r 1  8D rr rr             sta p_rs+2
+0005E9r 1  8D rr rr             sta p_w1+2
+0005ECr 1  8D rr rr             sta p_v1+2
+0005EFr 1  8D rr rr             sta p_w2+2
+0005F2r 1  8D rr rr             sta p_v2+2
+0005F5r 1  8D rr rr             sta p_a1+1
+0005F8r 1  8D rr rr             sta p_a2+1
+0005FBr 1  A9 00                lda #0
+0005FDr 1  8D rr rr             sta tp_cnt
+000600r 1  8D rr rr             sta tp_cnt+1
+000603r 1  8D rr rr             sta tp_flag
+000606r 1  8D rr rr             sta tp_diff
+000609r 1  AD rr rr             lda tp_kind
+00060Cr 1  F0 0B                beq tpq_nosave
+00060Er 1  A0 00                ldy #0
+000610r 1  B9 00 00     p_sv:   lda $0000,y
+000613r 1  99 rr rr             sta savebuf,y
+000616r 1  C8                   iny
+000617r 1  D0 F7                bne p_sv
+000619r 1               tpq_nosave:
+000619r 1                       ; --- padroes constantes ---
+000619r 1  A2 00                ldx #0
+00061Br 1  BD rr rr     tpq_cl:    lda pat_tab,x
+00061Er 1  8D rr rr             sta tp_ex
+000621r 1  A0 00                ldy #0
+000623r 1  99 00 00     p_w1:   sta $0000,y
+000626r 1  C8                   iny
+000627r 1  D0 FA                bne p_w1
+000629r 1  A0 00                ldy #0
+00062Br 1  B9 00 00     p_v1:   lda $0000,y
+00062Er 1  CD rr rr             cmp tp_ex
+000631r 1  D0 0B                bne tpq_e1
+000633r 1  C8           tpq_v1n:   iny
+000634r 1  D0 F5                bne p_v1
+000636r 1  E8                   inx
+000637r 1  E0 04                cpx #4
+000639r 1  D0 E0                bne tpq_cl
+00063Br 1  4C rr rr             jmp tpq_addr
+00063Er 1  8D rr rr EE  tpq_e1:    tp_err tpq_v1n
+000642r 1  rr rr D0 03  
+000646r 1  EE rr rr AD  
+00066Fr 1                       ; --- padroes de endereco ---
+00066Fr 1  A2 00        tpq_addr:  ldx #0
+000671r 1  BD rr rr     tpq_al:    lda mask_tab,x
+000674r 1  8D rr rr             sta p_a1m+1
+000677r 1  8D rr rr             sta p_a2m+1
+00067Ar 1  A0 00                ldy #0
+00067Cr 1  98           p_aw:   tya
+00067Dr 1  49 00        p_a1:   eor #0
+00067Fr 1  49 00        p_a1m:  eor #0
+000681r 1  99 00 00     p_w2:   sta $0000,y
+000684r 1  C8                   iny
+000685r 1  D0 F5                bne p_aw
+000687r 1  A0 00                ldy #0
+000689r 1  98           p_av:   tya
+00068Ar 1  49 00        p_a2:   eor #0
+00068Cr 1  49 00        p_a2m:  eor #0
+00068Er 1  8D rr rr             sta tp_ex
+000691r 1  B9 00 00     p_v2:   lda $0000,y
+000694r 1  CD rr rr             cmp tp_ex
+000697r 1  D0 0B                bne tpq_e2
+000699r 1  C8           tpq_v2n:   iny
+00069Ar 1  D0 ED                bne p_av
+00069Cr 1  E8                   inx
+00069Dr 1  E0 02                cpx #2
+00069Fr 1  D0 D0                bne tpq_al
+0006A1r 1  4C rr rr             jmp tpq_fin
+0006A4r 1  8D rr rr EE  tpq_e2:    tp_err tpq_v2n
+0006A8r 1  rr rr D0 03  
+0006ACr 1  EE rr rr AD  
+0006D5r 1  AD rr rr     tpq_fin:   lda tp_kind
+0006D8r 1  F0 0B                beq tpq_done
+0006DAr 1  A0 00                ldy #0
+0006DCr 1  B9 rr rr     tpq_rs:    lda savebuf,y
+0006DFr 1  99 00 00     p_rs:   sta $0000,y
+0006E2r 1  C8                   iny
+0006E3r 1  D0 F7                bne tpq_rs
+0006E5r 1  60           tpq_done:  rts
+0006E6r 1               
+0006E6r 1  00 FF 55 AA  pat_tab:  .byte $00,$FF,$55,$AA
+0006EAr 1  00 FF        mask_tab: .byte $00,$FF
+0006ECr 1  01 02 04 08  bitmask:  .byte $01,$02,$04,$08,$10,$20,$40,$80
+0006F0r 1  10 20 40 80  
+0006F4r 1  84 85 86 87  blksel:   .byte $84,$85,$86,$87,$8C,$8D,$8E,$8F
+0006F8r 1  8C 8D 8E 8F  
+0006FCr 1  0B 1C 2D 3E  tagtab:   .byte $0B,$1C,$2D,$3E,$4F,$60,$71,$82
+000700r 1  4F 60 71 82  
+000704r 1               
+000704r 1               ; ----------------------------------------------------------------------------
+000704r 1               ; Teclado
+000704r 1               ; ----------------------------------------------------------------------------
+000704r 1               getkey:                          ; espera soltar, depois espera uma tecla
+000704r 1  20 43 F0     @r:     jsr KEYPOLL
+000707r 1  B0 FB                bcs @r
+000709r 1  20 43 F0     @p:     jsr KEYPOLL
+00070Cr 1  90 FB                bcc @p
+00070Er 1  60                   rts
+00070Fr 1               
+00070Fr 1               poll_keys:
+00070Fr 1  20 43 F0             jsr KEYPOLL
+000712r 1  90 44                bcc @ret
+000714r 1  C9 9B                cmp #K_ESC
+000716r 1  F0 41                beq @stop
+000718r 1  C9 D1                cmp #$D1                ; Q
+00071Ar 1  F0 3D                beq @stop
+00071Cr 1  C9 A0                cmp #K_SPACE
+00071Er 1  D0 38                bne @ret
+000720r 1                       ; pausa
+000720r 1  A2 00 A0 04          at 0,4
+000724r 1  20 rr rr     
+000727r 1  A2 rr A0 rr          msg s_pause
+00072Br 1  20 rr rr     
+00072Er 1  20 43 F0     @rel:   jsr KEYPOLL
+000731r 1  B0 FB                bcs @rel
+000733r 1  20 43 F0     @wk:    jsr KEYPOLL
+000736r 1  90 FB                bcc @wk
+000738r 1  C9 9B                cmp #K_ESC
+00073Ar 1  F0 1D                beq @stop
+00073Cr 1  C9 D1                cmp #$D1                ; Q tambem para durante a pausa
+00073Er 1  F0 19                beq @stop
+000740r 1  20 43 F0     @rel2:  jsr KEYPOLL
+000743r 1  B0 FB                bcs @rel2
+000745r 1  A2 00 A0 04          at 0,4
+000749r 1  20 rr rr     
+00074Cr 1  A2 rr A0 rr          msg s_r4
+000750r 1  20 rr rr     
+000753r 1  A9 01                lda #1
+000755r 1  8D rr rr             sta v_dirty
+000758r 1  60           @ret:   rts
+000759r 1  A9 01        @stop:  lda #1
+00075Br 1  8D rr rr             sta v_stop
+00075Er 1  60                   rts
+00075Fr 1               
+00075Fr 1               ; ----------------------------------------------------------------------------
+00075Fr 1               ; Deteccao da expansao
+00075Fr 1               ;   v_detmask = blocos que passaram no teste de assinatura
+00075Fr 1               ;   v_present = blocos que serao testados (0, $0F ou $FF)
+00075Fr 1               ;   v_nblk    = 0, 4 ou 8
+00075Fr 1               ; ----------------------------------------------------------------------------
+00075Fr 1  AD 5A C0     detect: lda MAPROM
+000762r 1  AD 80 C0             lda EXP_OFF
+000765r 1                       ; grava as assinaturas, do bloco 7 ao 0 (se os blocos 4-7 forem copias
+000765r 1                       ; dos 0-3, as assinaturas dos blocos 0-3 gravadas depois vencem e os
+000765r 1                       ; blocos 4-7 falham na conferencia)
+000765r 1  A2 07                ldx #7
+000767r 1  8E rr rr     @w:     stx c_blk
+00076Ar 1  A9 00                lda #0
+00076Cr 1  8D rr rr             sta c_bank
+00076Fr 1  20 rr rr             jsr exp_enter
+000772r 1  AE rr rr             ldx c_blk
+000775r 1  BD rr rr             lda tagtab,x
+000778r 1  8D 00 D0             sta $D000               ; banco A
+00077Br 1  8D 00 E0             sta $E000
+00077Er 1  49 FF                eor #$FF
+000780r 1  8D FF FF             sta $FFFF
+000783r 1  A9 01                lda #1
+000785r 1  8D rr rr             sta c_bank
+000788r 1  20 rr rr             jsr exp_enter
+00078Br 1  AE rr rr             ldx c_blk
+00078Er 1  BD rr rr             lda tagtab,x
+000791r 1  49 5A                eor #$5A
+000793r 1  8D 00 D0             sta $D000               ; banco B
+000796r 1  AD 80 C0             lda EXP_OFF
+000799r 1  AE rr rr             ldx c_blk
+00079Cr 1  CA                   dex
+00079Dr 1  10 C8                bpl @w
+00079Fr 1                       ; confere
+00079Fr 1  A9 00                lda #0
+0007A1r 1  8D rr rr             sta v_detmask
+0007A4r 1  A2 00                ldx #0
+0007A6r 1  8E rr rr     @r:     stx c_blk
+0007A9r 1  A9 00                lda #0
+0007ABr 1  8D rr rr             sta c_bank
+0007AEr 1  20 rr rr             jsr exp_enter
+0007B1r 1  AE rr rr             ldx c_blk
+0007B4r 1  BD rr rr             lda tagtab,x
+0007B7r 1  CD 00 D0             cmp $D000
+0007BAr 1  D0 33                bne @bad
+0007BCr 1  CD 00 E0             cmp $E000
+0007BFr 1  D0 2E                bne @bad
+0007C1r 1  49 FF                eor #$FF
+0007C3r 1  CD FF FF             cmp $FFFF
+0007C6r 1  D0 27                bne @bad
+0007C8r 1  A9 01                lda #1
+0007CAr 1  8D rr rr             sta c_bank
+0007CDr 1  20 rr rr             jsr exp_enter
+0007D0r 1  AE rr rr             ldx c_blk
+0007D3r 1  BD rr rr             lda tagtab,x
+0007D6r 1  49 5A                eor #$5A
+0007D8r 1  CD 00 D0             cmp $D000
+0007DBr 1  D0 12                bne @bad
+0007DDr 1  AD 80 C0             lda EXP_OFF
+0007E0r 1  AE rr rr             ldx c_blk
+0007E3r 1  AD rr rr             lda v_detmask
+0007E6r 1  1D rr rr             ora bitmask,x
+0007E9r 1  8D rr rr             sta v_detmask
+0007ECr 1  4C rr rr             jmp @nx
+0007EFr 1  AD 80 C0     @bad:   lda EXP_OFF
+0007F2r 1  AE rr rr     @nx:    ldx c_blk
+0007F5r 1  E8                   inx
+0007F6r 1  E0 08                cpx #8
+0007F8r 1  D0 AC                bne @r
+0007FAr 1                       ; decide o tamanho
+0007FAr 1  A9 00                lda #0
+0007FCr 1  8D rr rr             sta v_nblk
+0007FFr 1  8D rr rr             sta v_present
+000802r 1  AD rr rr             lda v_detmask
+000805r 1  29 F0                and #$F0
+000807r 1  F0 0B                beq @low
+000809r 1  A9 08                lda #8
+00080Br 1  8D rr rr             sta v_nblk
+00080Er 1  A9 FF                lda #$FF
+000810r 1  8D rr rr             sta v_present
+000813r 1  60                   rts
+000814r 1  AD rr rr     @low:   lda v_detmask
+000817r 1  29 0F                and #$0F
+000819r 1  F0 0A                beq @none
+00081Br 1  A9 04                lda #4
+00081Dr 1  8D rr rr             sta v_nblk
+000820r 1  A9 0F                lda #$0F
+000822r 1  8D rr rr             sta v_present
+000825r 1  60           @none:  rts
+000826r 1               
+000826r 1               ; ----------------------------------------------------------------------------
+000826r 1               ; Diagnostico dos modos da expansao ($C080-$C08B): confronta o hardware com o
+000826r 1               ; modelo deduzido do esquema (folha TO112, ver manual).
+000826r 1               ; Para cada modo: (1) a expansao recebe uma marca T1 em $E100 (modo R/W);
+000826r 1               ; (2) entra no modo; (3) le $E100: se vier T1 a LEITURA e' da expansao, senao
+000826r 1               ; da memoria principal (ROM); (4) grava T2 em $E100; (5) volta ao modo R/W e
+000826r 1               ; le $E100: se vier T2 a ESCRITA foi para a expansao.
+000826r 1               ; ----------------------------------------------------------------------------
+000826r 1  AD 5A C0     diag:   lda MAPROM
+000829r 1  20 58 FC             jsr HOME
+00082Cr 1  A2 00 A0 00          at 0,0
+000830r 1  20 rr rr     
+000833r 1  A2 rr A0 rr          msg s_dtitle
+000837r 1  20 rr rr     
+00083Ar 1  A2 00 A0 02          at 0,2
+00083Er 1  20 rr rr     
+000841r 1  A2 rr A0 rr          msg s_dhead
+000845r 1  20 rr rr     
+000848r 1  A9 00                lda #0
+00084Ar 1  8D rr rr             sta d_i
+00084Dr 1  8D rr rr             sta d_bad
+000850r 1  AD rr rr     @lp:    lda d_i
+000853r 1  18                   clc
+000854r 1  69 03                adc #3
+000856r 1  A8                   tay
+000857r 1  A2 00                ldx #0
+000859r 1  20 rr rr             jsr gotoxy
+00085Cr 1  AE rr rr             ldx d_i
+00085Fr 1  BD rr rr             lda dn_lo,x
+000862r 1  AA                   tax
+000863r 1  AC rr rr             ldy d_i
+000866r 1  B9 rr rr             lda dn_hi,y
+000869r 1  A8                   tay
+00086Ar 1  20 rr rr             jsr putsz               ; nome do modo
+00086Dr 1                       ; marca T1 / T2
+00086Dr 1  A2 00                ldx #0
+00086Fr 1  20 rr rr             jsr exp_select
+000872r 1  AD 80 C0             lda EXP_OFF
+000875r 1  AD 00 E1             lda $E100               ; byte da ROM
+000878r 1  49 FF                eor #$FF
+00087Ar 1  8D rr rr             sta d_t1
+00087Dr 1  49 55                eor #$55
+00087Fr 1  8D rr rr             sta d_t2
+000882r 1  20 rr rr             jsr exp_rw_a
+000885r 1  AD rr rr             lda d_t1
+000888r 1  8D 00 E1             sta $E100
+00088Br 1                       ; entra no modo em teste
+00088Br 1  AE rr rr             ldx d_i
+00088Er 1  BD rr rr             lda dm_lo,x
+000891r 1  8D rr rr             sta @dj+1
+000894r 1  BD rr rr             lda dm_hi,x
+000897r 1  8D rr rr             sta @dj+2
+00089Ar 1  20 00 00     @dj:    jsr $0000
+00089Dr 1  AD 00 E1             lda $E100               ; leitura
+0008A0r 1  4D rr rr             eor d_t1
+0008A3r 1  D0 03                bne @rdmain
+0008A5r 1  A9 01                lda #1                  ; leitura da expansao
+0008A7r 1  2C                   .byte $2C
+0008A8r 1               @rdmain:
+0008A8r 1  A9 00                lda #0
+0008AAr 1  8D rr rr             sta d_rd
+0008ADr 1  AD rr rr             lda d_t2
+0008B0r 1  8D 00 E1             sta $E100               ; escrita
+0008B3r 1  20 rr rr             jsr exp_rw_a
+0008B6r 1  AD 00 E1             lda $E100
+0008B9r 1  4D rr rr             eor d_t2
+0008BCr 1  D0 03                bne @wrno
+0008BEr 1  A9 01                lda #1
+0008C0r 1  2C                   .byte $2C
+0008C1r 1  A9 00        @wrno:  lda #0
+0008C3r 1  8D rr rr             sta d_wr
+0008C6r 1  AD 80 C0             lda EXP_OFF
+0008C9r 1                       ; mostra
+0008C9r 1  A2 0B                ldx #11
+0008CBr 1  AD rr rr             lda d_i
+0008CEr 1  18                   clc
+0008CFr 1  69 03                adc #3
+0008D1r 1  A8                   tay
+0008D2r 1  20 rr rr             jsr gotoxy
+0008D5r 1  AD rr rr             lda d_rd
+0008D8r 1  F0 0A                beq @r0
+0008DAr 1  A2 rr A0 rr          msg s_exp
+0008DEr 1  20 rr rr     
+0008E1r 1  4C rr rr             jmp @rw
+0008E4r 1  A2 rr A0 rr  @r0:    msg s_main
+0008E8r 1  20 rr rr     
+0008EBr 1  A2 14        @rw:    ldx #20
+0008EDr 1  AD rr rr             lda d_i
+0008F0r 1  18                   clc
+0008F1r 1  69 03                adc #3
+0008F3r 1  A8                   tay
+0008F4r 1  20 rr rr             jsr gotoxy
+0008F7r 1  AD rr rr             lda d_wr
+0008FAr 1  F0 0A                beq @w0
+0008FCr 1  A2 rr A0 rr          msg s_exp
+000900r 1  20 rr rr     
+000903r 1  4C rr rr             jmp @cmp
+000906r 1  A2 rr A0 rr  @w0:    msg s_none
+00090Ar 1  20 rr rr     
+00090Dr 1  A2 1D        @cmp:   ldx #29
+00090Fr 1  AD rr rr             lda d_i
+000912r 1  18                   clc
+000913r 1  69 03                adc #3
+000915r 1  A8                   tay
+000916r 1  20 rr rr             jsr gotoxy
+000919r 1  AE rr rr             ldx d_i
+00091Cr 1  AD rr rr             lda d_rd
+00091Fr 1  DD rr rr             cmp exp_rd,x
+000922r 1  D0 12                bne @diff
+000924r 1  AD rr rr             lda d_wr
+000927r 1  DD rr rr             cmp exp_wr,x
+00092Ar 1  D0 0A                bne @diff
+00092Cr 1  A2 rr A0 rr          msg s_ok
+000930r 1  20 rr rr     
+000933r 1  4C rr rr             jmp @nx
+000936r 1  A2 rr A0 rr  @diff:  msg s_diff
+00093Ar 1  20 rr rr     
+00093Dr 1  EE rr rr             inc d_bad
+000940r 1  EE rr rr     @nx:    inc d_i
+000943r 1  AD rr rr             lda d_i
+000946r 1  C9 0A                cmp #10
+000948r 1  F0 03                beq @sum
+00094Ar 1  4C rr rr             jmp @lp
+00094Dr 1  A2 00 A0 0E  @sum:   at 0,14
+000951r 1  20 rr rr     
+000954r 1  AD rr rr             lda d_bad
+000957r 1  D0 0A                bne @bd
+000959r 1  A2 rr A0 rr          msg s_dok
+00095Dr 1  20 rr rr     
+000960r 1  4C rr rr             jmp @end
+000963r 1  A2 rr A0 rr  @bd:    msg s_dbad
+000967r 1  20 rr rr     
+00096Ar 1  A2 00 A0 10  @end:   at 0,16
+00096Er 1  20 rr rr     
+000971r 1  A2 rr A0 rr          msg s_dblk
+000975r 1  20 rr rr     
+000978r 1  AD rr rr             lda v_detmask
+00097Br 1  20 rr rr             jsr puthex
+00097Er 1  A2 00 A0 11          at 0,17
+000982r 1  20 rr rr     
+000985r 1  A2 rr A0 rr          msg s_dnb
+000989r 1  20 rr rr     
+00098Cr 1  AD rr rr             lda v_nblk
+00098Fr 1  18                   clc
+000990r 1  69 B0                adc #$B0
+000992r 1  20 rr rr             jsr putc
+000995r 1  A2 00 A0 17          at 0,23
+000999r 1  20 rr rr     
+00099Cr 1  A2 rr A0 rr          msg s_anykey
+0009A0r 1  20 rr rr     
+0009A3r 1  20 rr rr             jsr getkey
+0009A6r 1  4C rr rr             jmp menu
+0009A9r 1               
+0009A9r 1               ; stubs de acesso (cada um deixa a expansao no modo indicado)
+0009A9r 1  AD 80 C0     dm0:    lda EXP_OFF
+0009ACr 1  60                   rts
+0009ADr 1  AD 80 C0     dm1:    lda EXP_OFF
+0009B0r 1  AD 81 C0             lda EXP_A1
+0009B3r 1  60                   rts
+0009B4r 1  AD 80 C0     dm2:    lda EXP_OFF
+0009B7r 1  AD 81 C0             lda EXP_A1
+0009BAr 1  AD 81 C0             lda EXP_A1
+0009BDr 1  60                   rts
+0009BEr 1  AD 80 C0     dm3:    lda EXP_OFF
+0009C1r 1  AD 82 C0             lda EXP_A2
+0009C4r 1  60                   rts
+0009C5r 1  AD 80 C0     dm4:    lda EXP_OFF
+0009C8r 1  AD 83 C0             lda EXP_A3
+0009CBr 1  60                   rts
+0009CCr 1  AD 80 C0     dm5:    lda EXP_OFF
+0009CFr 1  AD 83 C0             lda EXP_A3
+0009D2r 1  AD 83 C0             lda EXP_A3
+0009D5r 1  60                   rts
+0009D6r 1  AD 88 C0     dm6:    lda EXP_B0
+0009D9r 1  60                   rts
+0009DAr 1  AD 88 C0     dm7:    lda EXP_B0
+0009DDr 1  AD 89 C0             lda EXP_B1
+0009E0r 1  AD 89 C0             lda EXP_B1
+0009E3r 1  60                   rts
+0009E4r 1  AD 88 C0     dm8:    lda EXP_B0
+0009E7r 1  AD 8A C0             lda EXP_B2
+0009EAr 1  60                   rts
+0009EBr 1  AD 88 C0     dm9:    lda EXP_B0
+0009EEr 1  AD 8B C0             lda EXP_B3
+0009F1r 1  AD 8B C0             lda EXP_B3
+0009F4r 1  60                   rts
+0009F5r 1  rr rr rr rr  dm_lo:  .byte <dm0,<dm1,<dm2,<dm3,<dm4,<dm5,<dm6,<dm7,<dm8,<dm9
+0009F9r 1  rr rr rr rr  
+0009FDr 1  rr rr        
+0009FFr 1  rr rr rr rr  dm_hi:  .byte >dm0,>dm1,>dm2,>dm3,>dm4,>dm5,>dm6,>dm7,>dm8,>dm9
+000A03r 1  rr rr rr rr  
+000A07r 1  rr rr        
+000A09r 1               ; resultado esperado pelo esquema: leitura (1 = expansao) e escrita (1 = expansao)
+000A09r 1  00 01 01 01  exp_rd: .byte 0,1,1,1,0,0,0,1,1,0
+000A0Dr 1  00 00 00 01  
+000A11r 1  01 00        
+000A13r 1  00 00 01 00  exp_wr: .byte 0,0,1,0,0,1,0,1,0,1
+000A17r 1  00 01 00 01  
+000A1Br 1  00 01        
+000A1Dr 1  rr rr rr rr  dn_lo:  .byte <n0,<n1,<n2,<n3,<n4,<n5,<n6,<n7,<n8,<n9
+000A21r 1  rr rr rr rr  
+000A25r 1  rr rr        
+000A27r 1  rr rr rr rr  dn_hi:  .byte >n0,>n1,>n2,>n3,>n4,>n5,>n6,>n7,>n8,>n9
+000A2Br 1  rr rr rr rr  
+000A2Fr 1  rr rr        
+000A31r 1  43 30 38 30  n0:     .byte "C080     ",0
+000A35r 1  20 20 20 20  
+000A39r 1  20 00        
+000A3Br 1  43 30 38 31  n1:     .byte "C081     ",0
+000A3Fr 1  20 20 20 20  
+000A43r 1  20 00        
+000A45r 1  43 30 38 31  n2:     .byte "C081 X2  ",0
+000A49r 1  20 58 32 20  
+000A4Dr 1  20 00        
+000A4Fr 1  43 30 38 32  n3:     .byte "C082     ",0
+000A53r 1  20 20 20 20  
+000A57r 1  20 00        
+000A59r 1  43 30 38 33  n4:     .byte "C083     ",0
+000A5Dr 1  20 20 20 20  
+000A61r 1  20 00        
+000A63r 1  43 30 38 33  n5:     .byte "C083 X2  ",0
+000A67r 1  20 58 32 20  
+000A6Br 1  20 00        
+000A6Dr 1  43 30 38 38  n6:     .byte "C088     ",0
+000A71r 1  20 20 20 20  
+000A75r 1  20 00        
+000A77r 1  43 30 38 39  n7:     .byte "C089 X2  ",0
+000A7Br 1  20 58 32 20  
+000A7Fr 1  20 00        
+000A81r 1  43 30 38 41  n8:     .byte "C08A     ",0
+000A85r 1  20 20 20 20  
+000A89r 1  20 00        
+000A8Br 1  43 30 38 42  n9:     .byte "C08B X2  ",0
+000A8Fr 1  20 58 32 20  
+000A93r 1  20 00        
+000A95r 1               
+000A95r 1               ; ----------------------------------------------------------------------------
+000A95r 1               ; Texto: utilitarios
+000A95r 1               ; ----------------------------------------------------------------------------
+000A95r 1  86 24        gotoxy: stx CH
+000A97r 1  84 25                sty CV
+000A99r 1  60                   rts
+000A9Ar 1               
+000A9Ar 1  09 80        putc:   ora #$80
+000A9Cr 1  8E rr rr             stx u_x
+000A9Fr 1  8C rr rr             sty u_y
+000AA2r 1  20 ED FD             jsr COUT
+000AA5r 1  AE rr rr             ldx u_x
+000AA8r 1  AC rr rr             ldy u_y
+000AABr 1  60                   rts
+000AACr 1               
+000AACr 1  8E rr rr     puthex: stx u_x
+000AAFr 1  8C rr rr             sty u_y
+000AB2r 1  20 DA FD             jsr PRBYTE
+000AB5r 1  AE rr rr             ldx u_x
+000AB8r 1  AC rr rr             ldy u_y
+000ABBr 1  60                   rts
+000ABCr 1               
+000ABCr 1               ; X/Y = endereco da string (terminada em 0)
+000ABCr 1  8E rr rr     putsz:  stx @ps+1
+000ABFr 1  8C rr rr             sty @ps+2
+000AC2r 1  A0 00                ldy #0
+000AC4r 1  B9 00 00     @ps:    lda $0000,y
+000AC7r 1  F0 0C                beq @e
+000AC9r 1  8C rr rr             sty u_t
+000ACCr 1  20 rr rr             jsr putc
+000ACFr 1  AC rr rr             ldy u_t
+000AD2r 1  C8                   iny
+000AD3r 1  D0 EF                bne @ps
+000AD5r 1  60           @e:     rts
+000AD6r 1               
+000AD6r 1               ; imprime v_dec (24 bits) com X+1 digitos (X = 7 -> 8 digitos)
+000AD6r 1               printdec:
+000AD6r 1  A0 00        @dg:    ldy #0
+000AD8r 1  38           @try:   sec
+000AD9r 1  AD rr rr             lda v_dec
+000ADCr 1  FD rr rr             sbc pow0,x
+000ADFr 1  8D rr rr             sta v_tmp
+000AE2r 1  AD rr rr             lda v_dec+1
+000AE5r 1  FD rr rr             sbc pow1,x
+000AE8r 1  8D rr rr             sta v_tmp+1
+000AEBr 1  AD rr rr             lda v_dec+2
+000AEEr 1  FD rr rr             sbc pow2,x
+000AF1r 1  90 13                bcc @pr
+000AF3r 1  8D rr rr             sta v_dec+2
+000AF6r 1  AD rr rr             lda v_tmp
+000AF9r 1  8D rr rr             sta v_dec
+000AFCr 1  AD rr rr             lda v_tmp+1
+000AFFr 1  8D rr rr             sta v_dec+1
+000B02r 1  C8                   iny
+000B03r 1  4C rr rr             jmp @try
+000B06r 1  98           @pr:    tya
+000B07r 1  09 30                ora #$30
+000B09r 1  8E rr rr             stx u_pd
+000B0Cr 1  20 rr rr             jsr putc
+000B0Fr 1  AE rr rr             ldx u_pd
+000B12r 1  CA                   dex
+000B13r 1  10 C1                bpl @dg
+000B15r 1  60                   rts
+000B16r 1  01 0A 64 E8  pow0:   .byte <1,<10,<100,<1000,<10000,<100000,<1000000,<10000000
+000B1Ar 1  10 A0 40 80  
+000B1Er 1  00 00 00 03  pow1:   .byte >1,>10,>100,>1000,>10000,<(100000>>8),<(1000000>>8),<(10000000>>8)
+000B22r 1  27 86 42 96  
+000B26r 1  00 00 00 00  pow2:   .byte 0,0,0,0,0,<(100000>>16),<(1000000>>16),<(10000000>>16)
+000B2Ar 1  00 01 0F 98  
+000B2Er 1               
+000B2Er 1               ; ----------------------------------------------------------------------------
+000B2Er 1               ; Interface do teste
+000B2Er 1               ; ----------------------------------------------------------------------------
+000B2Er 1               ui_static:
+000B2Er 1  20 58 FC             jsr HOME
+000B31r 1  A2 00 A0 00          at 0,0
+000B35r 1  20 rr rr     
+000B38r 1  A2 rr A0 rr          msg s_title
+000B3Cr 1  20 rr rr     
+000B3Fr 1  A2 00 A0 01          at 0,1
+000B43r 1  20 rr rr     
+000B46r 1  A2 rr A0 rr          msg s_keys
+000B4Ar 1  20 rr rr     
+000B4Dr 1  A2 00 A0 02          at 0,2
+000B51r 1  20 rr rr     
+000B54r 1  A2 rr A0 rr          msg s_r2
+000B58r 1  20 rr rr     
+000B5Br 1  A2 00 A0 04          at 0,4
+000B5Fr 1  20 rr rr     
+000B62r 1  A2 rr A0 rr          msg s_r4
+000B66r 1  20 rr rr     
+000B69r 1  A2 00 A0 05          at 0,5
+000B6Dr 1  20 rr rr     
+000B70r 1  A2 rr A0 rr          msg s_r5
+000B74r 1  20 rr rr     
+000B77r 1  A2 00 A0 07          at 0,7
+000B7Br 1  20 rr rr     
+000B7Er 1  A2 rr A0 rr          msg s_r7
+000B82r 1  20 rr rr     
+000B85r 1  A2 00 A0 0C          at 0,12
+000B89r 1  20 rr rr     
+000B8Cr 1  A2 rr A0 rr          msg s_r12
+000B90r 1  20 rr rr     
+000B93r 1                       ; rotulos das linhas da base
+000B93r 1  A2 00 A0 08          at 0,8
+000B97r 1  20 rr rr     
+000B9Ar 1  A2 rr A0 rr          msg s_l0
+000B9Er 1  20 rr rr     
+000BA1r 1  A2 00 A0 09          at 0,9
+000BA5r 1  20 rr rr     
+000BA8r 1  A2 rr A0 rr          msg s_l1
+000BACr 1  20 rr rr     
+000BAFr 1  A2 00 A0 0A          at 0,10
+000BB3r 1  20 rr rr     
+000BB6r 1  A2 rr A0 rr          msg s_l2
+000BBAr 1  20 rr rr     
+000BBDr 1  A2 00 A0 0B          at 0,11
+000BC1r 1  20 rr rr     
+000BC4r 1  A2 rr A0 rr          msg s_l3
+000BC8r 1  20 rr rr     
+000BCBr 1                       ; rotulos dos blocos
+000BCBr 1  A2 00                ldx #0
+000BCDr 1  8E rr rr     @bl:    stx u_i
+000BD0r 1  8A                   txa
+000BD1r 1  18                   clc
+000BD2r 1  69 0D                adc #13
+000BD4r 1  A8                   tay
+000BD5r 1  A2 00                ldx #0
+000BD7r 1  20 rr rr             jsr gotoxy
+000BDAr 1  A9 42                lda #'B'
+000BDCr 1  20 rr rr             jsr putc
+000BDFr 1  AD rr rr             lda u_i
+000BE2r 1  18                   clc
+000BE3r 1  69 B0                adc #$B0
+000BE5r 1  20 rr rr             jsr putc
+000BE8r 1  AE rr rr             ldx u_i
+000BEBr 1  E8                   inx
+000BECr 1  E0 08                cpx #8
+000BEEr 1  D0 DD                bne @bl
+000BF0r 1  60                   rts
+000BF1r 1               
+000BF1r 1               ; desenha todas as celulas conforme v_map
+000BF1r 1               ui_grid:
+000BF1r 1  A2 00                ldx #0
+000BF3r 1  8E rr rr     @g:     stx u_i
+000BF6r 1  BD rr rr             lda v_map,x
+000BF9r 1  20 rr rr             jsr ui_cell_x
+000BFCr 1  AE rr rr             ldx u_i
+000BFFr 1  E8                   inx
+000C00r 1  E0 C0                cpx #192
+000C02r 1  D0 EF                bne @g
+000C04r 1  60                   rts
+000C05r 1               
+000C05r 1               ; X = celula global (0..191), A = estado (0 '.', 1 '#', 2 'X', 3 '*', 4 '-')
+000C05r 1               ui_cell_x:
+000C05r 1  A8                   tay
+000C06r 1  B9 rr rr             lda cellch,y
+000C09r 1  8D rr rr             sta u_c
+000C0Cr 1  E0 40                cpx #64
+000C0Er 1  B0 13                bcs @exp
+000C10r 1                       ; base: linha 8 + g/16, coluna 5 + g%16
+000C10r 1  8A                   txa
+000C11r 1  4A                   lsr a
+000C12r 1  4A                   lsr a
+000C13r 1  4A                   lsr a
+000C14r 1  4A                   lsr a
+000C15r 1  18                   clc
+000C16r 1  69 08                adc #8
+000C18r 1  A8                   tay
+000C19r 1  8A                   txa
+000C1Ar 1  29 0F                and #$0F
+000C1Cr 1  18                   clc
+000C1Dr 1  69 05                adc #5
+000C1Fr 1  AA                   tax
+000C20r 1  4C rr rr             jmp @put
+000C23r 1  8A           @exp:   txa
+000C24r 1  38                   sec
+000C25r 1  E9 40                sbc #64
+000C27r 1  48                   pha
+000C28r 1  4A                   lsr a
+000C29r 1  4A                   lsr a
+000C2Ar 1  4A                   lsr a
+000C2Br 1  4A                   lsr a
+000C2Cr 1  18                   clc
+000C2Dr 1  69 0D                adc #13
+000C2Fr 1  A8                   tay
+000C30r 1  68                   pla
+000C31r 1  29 0F                and #$0F
+000C33r 1  18                   clc
+000C34r 1  69 03                adc #3
+000C36r 1  AA                   tax
+000C37r 1  20 rr rr     @put:   jsr gotoxy
+000C3Ar 1  AD rr rr             lda u_c
+000C3Dr 1  4C rr rr             jmp putc
+000C40r 1               
+000C40r 1  2E 23 58 2A  cellch: .byte '.','#','X','*','-'
+000C44r 1  2D           
+000C45r 1               
+000C45r 1               ; -- inicio de um chunk: marca a celula '*', mostra faixa/regiao e o "ativo"
+000C45r 1               ui_chunk_begin:
+000C45r 1  AE rr rr             ldx c_g
+000C48r 1  A9 03                lda #3
+000C4Ar 1  20 rr rr             jsr ui_cell_x
+000C4Dr 1  A2 00 A0 03          at 0,3
+000C51r 1  20 rr rr     
+000C54r 1  A2 rr A0 rr          msg s_blk39
+000C58r 1  20 rr rr     
+000C5Br 1  A2 00 A0 03          at 0,3
+000C5Fr 1  20 rr rr     
+000C62r 1  A2 rr A0 rr          msg s_r3
+000C66r 1  20 rr rr     
+000C69r 1  AD rr rr             lda c_page
+000C6Cr 1  20 rr rr             jsr puthex
+000C6Fr 1  A9 30                lda #'0'
+000C71r 1  20 rr rr             jsr putc
+000C74r 1  A9 30                lda #'0'
+000C76r 1  20 rr rr             jsr putc
+000C79r 1  A9 2D                lda #'-'
+000C7Br 1  20 rr rr             jsr putc
+000C7Er 1  A9 24                lda #'$'
+000C80r 1  20 rr rr             jsr putc
+000C83r 1  AD rr rr             lda c_page
+000C86r 1  18                   clc
+000C87r 1  6D rr rr             adc c_np
+000C8Ar 1  38                   sec
+000C8Br 1  E9 01                sbc #1
+000C8Dr 1  20 rr rr             jsr puthex
+000C90r 1  A9 46                lda #'F'
+000C92r 1  20 rr rr             jsr putc
+000C95r 1  A9 46                lda #'F'
+000C97r 1  20 rr rr             jsr putc
+000C9Ar 1  A9 20                lda #' '
+000C9Cr 1  20 rr rr             jsr putc
+000C9Fr 1  AD rr rr             lda c_exp
+000CA2r 1  D0 0A                bne @e
+000CA4r 1  A2 rr A0 rr          msg s_base
+000CA8r 1  20 rr rr     
+000CABr 1  4C rr rr             jmp @sp
+000CAEr 1  A2 rr A0 rr  @e:     msg s_expb
+000CB2r 1  20 rr rr     
+000CB5r 1  AD rr rr             lda c_blk
+000CB8r 1  18                   clc
+000CB9r 1  69 B0                adc #$B0
+000CBBr 1  20 rr rr             jsr putc
+000CBEr 1  A9 20                lda #' '
+000CC0r 1  20 rr rr             jsr putc
+000CC3r 1  AD rr rr             lda c_bank
+000CC6r 1  D0 11                bne @bb
+000CC8r 1  AD rr rr             lda c_page
+000CCBr 1  C9 E0                cmp #$E0
+000CCDr 1  B0 14                bcs @up
+000CCFr 1  A2 rr A0 rr          msg s_bancoA
+000CD3r 1  20 rr rr     
+000CD6r 1  4C rr rr             jmp @sp
+000CD9r 1  A2 rr A0 rr  @bb:    msg s_bancoB
+000CDDr 1  20 rr rr     
+000CE0r 1  4C rr rr             jmp @sp
+000CE3r 1  A2 rr A0 rr  @up:    msg s_alta
+000CE7r 1  20 rr rr     
+000CEAr 1               @sp:    ; "ativo": gira
+000CEAr 1  A2 07 A0 04          at 7,4
+000CEEr 1  20 rr rr     
+000CF1r 1  EE rr rr             inc v_spin
+000CF4r 1  AD rr rr             lda v_spin
+000CF7r 1  29 03                and #3
+000CF9r 1  AA                   tax
+000CFAr 1  BD rr rr             lda spin,x
+000CFDr 1  4C rr rr             jmp putc
+000D00r 1  2D 2B 2A 2B  spin:   .byte '-','+','*','+'
+000D04r 1               
+000D04r 1               ; -- fim de um chunk
+000D04r 1               ui_chunk_end:
+000D04r 1  AE rr rr             ldx c_g
+000D07r 1  AD rr rr             lda c_bad
+000D0Ar 1  F0 03                beq @ok
+000D0Cr 1  A9 02                lda #2
+000D0Er 1  2C                   .byte $2C
+000D0Fr 1  A9 01        @ok:    lda #1
+000D11r 1  8D rr rr             sta u_s
+000D14r 1  AD rr rr             lda u_s
+000D17r 1  AE rr rr             ldx c_g
+000D1Ar 1  9D rr rr             sta v_map,x
+000D1Dr 1  20 rr rr             jsr ui_cell_x
+000D20r 1  AD rr rr             lda v_dirty
+000D23r 1  F0 03                beq @r
+000D25r 1  20 rr rr             jsr ui_counts
+000D28r 1  60           @r:     rts
+000D29r 1               
+000D29r 1               ; -- contadores
+000D29r 1               ui_counts:
+000D29r 1  A9 00                lda #0
+000D2Br 1  8D rr rr             sta v_dirty
+000D2Er 1                       ; linha 2: passada e erros
+000D2Er 1  A2 08 A0 02          at 8,2
+000D32r 1  20 rr rr     
+000D35r 1  AD rr rr             lda v_pass
+000D38r 1  8D rr rr             sta v_dec
+000D3Br 1  AD rr rr             lda v_pass+1
+000D3Er 1  8D rr rr             sta v_dec+1
+000D41r 1  A9 00                lda #0
+000D43r 1  8D rr rr             sta v_dec+2
+000D46r 1  A2 05                ldx #5
+000D48r 1  20 rr rr             jsr printdec
+000D4Br 1  A2 16 A0 02          at 22,2
+000D4Fr 1  20 rr rr     
+000D52r 1  AD rr rr             lda v_err
+000D55r 1  8D rr rr             sta v_dec
+000D58r 1  AD rr rr             lda v_err+1
+000D5Br 1  8D rr rr             sta v_dec+1
+000D5Er 1  AD rr rr             lda v_err+2
+000D61r 1  8D rr rr             sta v_dec+2
+000D64r 1  A2 07                ldx #7
+000D66r 1  20 rr rr             jsr printdec
+000D69r 1                       ; linha 4: passada anterior
+000D69r 1  AD rr rr             lda v_hasprev
+000D6Cr 1  F0 1E                beq @nop
+000D6Er 1  A2 14 A0 04          at 20,4
+000D72r 1  20 rr rr     
+000D75r 1  AD rr rr             lda v_perr
+000D78r 1  8D rr rr             sta v_dec
+000D7Br 1  AD rr rr             lda v_perr+1
+000D7Er 1  8D rr rr             sta v_dec+1
+000D81r 1  AD rr rr             lda v_perr+2
+000D84r 1  8D rr rr             sta v_dec+2
+000D87r 1  A2 07                ldx #7
+000D89r 1  20 rr rr             jsr printdec
+000D8Cr 1               @nop:   ; linha 5: bits com erro
+000D8Cr 1  A2 14 A0 05          at 20,5
+000D90r 1  20 rr rr     
+000D93r 1  AD rr rr             lda v_bdiff
+000D96r 1  20 rr rr             jsr puthex
+000D99r 1  A2 1B A0 05          at 27,5
+000D9Dr 1  20 rr rr     
+000DA0r 1  AD rr rr             lda v_ediff
+000DA3r 1  20 rr rr             jsr puthex
+000DA6r 1                       ; base
+000DA6r 1  A2 20 A0 07          at 32,7
+000DAAr 1  20 rr rr     
+000DADr 1  A2 00                ldx #0
+000DAFr 1  20 rr rr             jsr print_rerr
+000DB2r 1                       ; blocos
+000DB2r 1  A9 00                lda #0
+000DB4r 1  8D rr rr             sta u_i
+000DB7r 1  AD rr rr     @bk:    lda u_i
+000DBAr 1  18                   clc
+000DBBr 1  69 0D                adc #13
+000DBDr 1  A8                   tay
+000DBEr 1  A2 18                ldx #24
+000DC0r 1  20 rr rr             jsr gotoxy
+000DC3r 1  AD rr rr             lda u_i
+000DC6r 1  18                   clc
+000DC7r 1  69 01                adc #1
+000DC9r 1  AA                   tax
+000DCAr 1  20 rr rr             jsr print_rerr
+000DCDr 1  AD rr rr             lda u_i
+000DD0r 1  18                   clc
+000DD1r 1  69 0D                adc #13
+000DD3r 1  A8                   tay
+000DD4r 1  A2 24                ldx #36
+000DD6r 1  20 rr rr             jsr gotoxy
+000DD9r 1  AE rr rr             ldx u_i
+000DDCr 1  E8                   inx
+000DDDr 1  BD rr rr             lda v_rdiff,x
+000DE0r 1  20 rr rr             jsr puthex
+000DE3r 1  EE rr rr             inc u_i
+000DE6r 1  AD rr rr             lda u_i
+000DE9r 1  C9 08                cmp #8
+000DEBr 1  D0 CA                bne @bk
+000DEDr 1                       ; erros recentes
+000DEDr 1  AD rr rr             lda v_haserr
+000DF0r 1  F0 1F                beq @ret
+000DF2r 1  A2 00 A0 16          at 0,22
+000DF6r 1  20 rr rr     
+000DF9r 1  A2 00                ldx #0
+000DFBr 1  20 rr rr             jsr print_log
+000DFEr 1  AD rr rr             lda v_haserr
+000E01r 1  C9 02                cmp #2
+000E03r 1  90 0C                bcc @ret
+000E05r 1  A2 00 A0 17          at 0,23
+000E09r 1  20 rr rr     
+000E0Cr 1  A2 05                ldx #5
+000E0Er 1  20 rr rr             jsr print_log
+000E11r 1  60           @ret:   rts
+000E12r 1               
+000E12r 1               ; imprime o contador de erros da regiao X com 6 digitos
+000E12r 1               print_rerr:
+000E12r 1  8A                   txa
+000E13r 1  0A                   asl a
+000E14r 1  8E rr rr             stx u_t
+000E17r 1  18                   clc
+000E18r 1  6D rr rr             adc u_t
+000E1Br 1  AA                   tax
+000E1Cr 1  BD rr rr             lda v_rerr,x
+000E1Fr 1  8D rr rr             sta v_dec
+000E22r 1  BD rr rr             lda v_rerr+1,x
+000E25r 1  8D rr rr             sta v_dec+1
+000E28r 1  BD rr rr             lda v_rerr+2,x
+000E2Br 1  8D rr rr             sta v_dec+2
+000E2Er 1  A2 05                ldx #5
+000E30r 1  4C rr rr             jmp printdec
+000E33r 1               
+000E33r 1               ; imprime a linha de log que comeca em l0+X (l0 ou l1)
+000E33r 1               print_log:
+000E33r 1  BD rr rr             lda l0,x
+000E36r 1  C9 00                cmp #0
+000E38r 1  8E rr rr             stx u_x2
+000E3Br 1  BD rr rr             lda l0+4,x
+000E3Er 1  D0 00                bne @any
+000E40r 1                       ; sem valor de regiao: pode ser erro em $xx00 da base; usa flag em u_t
+000E40r 1  A2 rr A0 rr  @any:   msg s_lg1
+000E44r 1  20 rr rr     
+000E47r 1  AE rr rr             ldx u_x2
+000E4Ar 1  BD rr rr             lda l0+1,x
+000E4Dr 1  20 rr rr             jsr puthex
+000E50r 1  BD rr rr             lda l0,x
+000E53r 1  20 rr rr             jsr puthex
+000E56r 1  A2 rr A0 rr          msg s_lg2
+000E5Ar 1  20 rr rr     
+000E5Dr 1  AE rr rr             ldx u_x2
+000E60r 1  BD rr rr             lda l0+2,x
+000E63r 1  20 rr rr             jsr puthex
+000E66r 1  A2 rr A0 rr          msg s_lg3
+000E6Ar 1  20 rr rr     
+000E6Dr 1  AE rr rr             ldx u_x2
+000E70r 1  BD rr rr             lda l0+3,x
+000E73r 1  20 rr rr             jsr puthex
+000E76r 1  A9 20                lda #' '
+000E78r 1  20 rr rr             jsr putc
+000E7Br 1  AE rr rr             ldx u_x2
+000E7Er 1  BD rr rr             lda l0+4,x
+000E81r 1  D0 08                bne @ex
+000E83r 1  A2 rr A0 rr          msg s_basel
+000E87r 1  20 rr rr     
+000E8Ar 1  60                   rts
+000E8Br 1  48           @ex:    pha
+000E8Cr 1  A2 rr A0 rr          msg s_expb
+000E90r 1  20 rr rr     
+000E93r 1  68                   pla
+000E94r 1  18                   clc
+000E95r 1  69 AF                adc #$AF                ; bloco = reg-1 -> digito
+000E97r 1  20 rr rr             jsr putc
+000E9Ar 1  A2 rr A0 rr          msg s_padl
+000E9Er 1  20 rr rr     
+000EA1r 1  60                   rts
+000EA2r 1               
+000EA2r 1               ; ----------------------------------------------------------------------------
+000EA2r 1               ; Textos (ASCII; o bit 7 e' acrescentado ao imprimir)
+000EA2r 1               ; ----------------------------------------------------------------------------
+000EA2r 1  54 4B 32 30  s_title: .byte "TK2000 MEMTEST V1.04  TABAJARA LABS",0
+000EA6r 1  30 30 20 4D  
+000EAAr 1  45 4D 54 45  
+000EC6r 1  52 41 4D 54  s_sub:   .byte "RAMTEST: BASE 64K + EXPANSAO 64/128K",0
+000ECAr 1  45 53 54 3A  
+000ECEr 1  20 42 41 53  
+000EEBr 1  45 53 50 41  s_keys:  .byte "ESPACO=PAUSA  Q=PARAR (VOLTA AO MENU)",0
+000EEFr 1  43 4F 3D 50  
+000EF3r 1  41 55 53 41  
+000F11r 1  50 41 53 53  s_r2:    .byte "PASSADA 000000  ERROS 00000000",0
+000F15r 1  41 44 41 20  
+000F19r 1  30 30 30 30  
+000F30r 1  54 45 53 54  s_r3:    .byte "TESTANDO $",0
+000F34r 1  41 4E 44 4F  
+000F38r 1  20 24 00     
+000F3Br 1  41 54 49 56  s_r4:    .byte "ATIVO:    ANTERIOR: 00000000     ",0
+000F3Fr 1  4F 3A 20 20  
+000F43r 1  20 20 41 4E  
+000F5Dr 1  50 41 55 53  s_pause: .byte "PAUSADO - APERTE UMA TECLA       ",0
+000F61r 1  41 44 4F 20  
+000F65r 1  2D 20 41 50  
+000F7Fr 1  42 49 54 53  s_r5:    .byte "BITS COM ERRO: BASE 00 EXP 00",0
+000F83r 1  20 43 4F 4D  
+000F87r 1  20 45 52 52  
+000F9Dr 1  42 41 53 45  s_r7:    .byte "BASE 64K (CADA . = 1K)      ERR 000000",0
+000FA1r 1  20 36 34 4B  
+000FA5r 1  20 28 43 41  
+000FC4r 1  45 58 50 41  s_r12:   .byte "EXPANSAO (1 LINHA = 16K, . = 1K)",0
+000FC8r 1  4E 53 41 4F  
+000FCCr 1  20 28 31 20  
+000FE5r 1  30 30 30 30  s_l0:    .byte "0000",0
+000FE9r 1  00           
+000FEAr 1  34 30 30 30  s_l1:    .byte "4000",0
+000FEEr 1  00           
+000FEFr 1  38 30 30 30  s_l2:    .byte "8000",0
+000FF3r 1  00           
+000FF4r 1  43 30 30 30  s_l3:    .byte "C000",0
+000FF8r 1  00           
+000FF9r 1  42 41 53 45  s_base:  .byte "BASE RAM       ",0
+000FFDr 1  20 52 41 4D  
+001001r 1  20 20 20 20  
+001009r 1  42 41 53 45  s_basel: .byte "BASE      ",0
+00100Dr 1  20 20 20 20  
+001011r 1  20 20 00     
+001014r 1  20 20 20 20  s_padl:  .byte "         ",0
+001018r 1  20 20 20 20  
+00101Cr 1  20 00        
+00101Er 1  20 20 20 20  s_blk39: .byte "                                       ",0
+001022r 1  20 20 20 20  
+001026r 1  20 20 20 20  
+001046r 1  45 58 50 20  s_expb:  .byte "EXP B",0
+00104Ar 1  42 00        
+00104Cr 1  42 41 4E 43  s_bancoA: .byte "BANCO A  ",0
+001050r 1  4F 20 41 20  
+001054r 1  20 00        
+001056r 1  42 41 4E 43  s_bancoB: .byte "BANCO B  ",0
+00105Ar 1  4F 20 42 20  
+00105Er 1  20 00        
+001060r 1  50 41 52 54  s_alta:  .byte "PARTE ALTA",0
+001064r 1  45 20 41 4C  
+001068r 1  54 41 00     
+00106Br 1  45 52 52 4F  s_lg1:   .byte "ERRO $",0
+00106Fr 1  20 24 00     
+001072r 1  20 45 53 50  s_lg2:   .byte " ESP:",0
+001076r 1  3A 00        
+001078r 1  20 4C 49 44  s_lg3:   .byte " LIDO:",0
+00107Cr 1  4F 3A 00     
+00107Fr 1  45 58 50 41  s_det:   .byte "EXPANSAO DE MEMORIA:",0
+001083r 1  4E 53 41 4F  
+001087r 1  20 44 45 20  
+001094r 1  4E 41 4F 20  s_noexp: .byte "NAO DETECTADA (SO A BASE SERA TESTADA)",0
+001098r 1  44 45 54 45  
+00109Cr 1  43 54 41 44  
+0010BBr 1  44 45 54 45  s_expf:  .byte "DETECTADA: ",0
+0010BFr 1  43 54 41 44  
+0010C3r 1  41 3A 20 00  
+0010C7r 1  20 42 4C 4F  s_blocos: .byte " BLOCOS DE 16K = ",0
+0010CBr 1  43 4F 53 20  
+0010CFr 1  44 45 20 31  
+0010D9r 1  36 34 4B 00  s_64k:   .byte "64K",0
+0010DDr 1  31 32 38 4B  s_128k:  .byte "128K",0
+0010E1r 1  00           
+0010E2r 1  41 54 45 4E  s_warn:  .byte "ATENCAO: BLOCOS QUE RESPONDERAM: $",0
+0010E6r 1  43 41 4F 3A  
+0010EAr 1  20 42 4C 4F  
+001105r 1  31 20 2D 20  s_o1:    .byte "1 - TESTE COMPLETO (BASE + EXPANSAO)",0
+001109r 1  54 45 53 54  
+00110Dr 1  45 20 43 4F  
+00112Ar 1  32 20 2D 20  s_o2:    .byte "2 - SOMENTE BASE (64K)",0
+00112Er 1  53 4F 4D 45  
+001132r 1  4E 54 45 20  
+001141r 1  33 20 2D 20  s_o3:    .byte "3 - SOMENTE EXPANSAO",0
+001145r 1  53 4F 4D 45  
+001149r 1  4E 54 45 20  
+001156r 1  44 20 2D 20  s_o4:    .byte "D - DIAGNOSTICO DA EXPANSAO",0
+00115Ar 1  44 49 41 47  
+00115Er 1  4E 4F 53 54  
+001172r 1  51 20 2D 20  s_o5:    .byte "Q - REINICIAR O COMPUTADOR",0
+001176r 1  52 45 49 4E  
+00117Ar 1  49 43 49 41  
+00118Dr 1  49 4E 54 45  s_card:  .byte "INTERFACE DE DISCO: PULA $C100-$C1FF",0
+001191r 1  52 46 41 43  
+001195r 1  45 20 44 45  
+0011B2r 1  55 4C 54 49  s_last:  .byte "ULTIMO TESTE:",0
+0011B6r 1  4D 4F 20 54  
+0011BAr 1  45 53 54 45  
+0011C0r 1  20 20 50 41  s_lastp: .byte "  PASSADAS COMPLETAS: ",0
+0011C4r 1  53 53 41 44  
+0011C8r 1  41 53 20 43  
+0011D7r 1  20 20 45 52  s_laste: .byte "  ERROS TOTAIS: ",0
+0011DBr 1  52 4F 53 20  
+0011DFr 1  54 4F 54 41  
+0011E8r 1  56 45 52 53  s_ver:   .byte "VERSAO 1.04 - "
+0011ECr 1  41 4F 20 31  
+0011F0r 1  2E 30 34 20  
+0011F6r 1                        .include "data.inc"
+0011F6r 2  32 31 2F 31  .byte "21/12/2026 23:39"
+0011FAr 2  32 2F 32 30  
+0011FEr 2  32 36 20 32  
+001206r 2               
+001206r 1  00                    .byte 0
+001207r 1  47 49 54 48  s_url:   .byte "GITHUB.COM/TABAJARALABS/TK2000-MEMTEST",0
+00120Br 1  55 42 2E 43  
+00120Fr 1  4F 4D 2F 54  
+00122Er 1  44 49 41 47  s_dtitle: .byte "DIAGNOSTICO DA EXPANSAO (ESQ. TO112)",0
+001232r 1  4E 4F 53 54  
+001236r 1  49 43 4F 20  
+001253r 1  4D 4F 44 4F  s_dhead: .byte "MODO      LEITURA  GRAVACAO  ESQUEMA",0
+001257r 1  20 20 20 20  
+00125Br 1  20 20 4C 45  
+001278r 1  45 58 50 41  s_exp:   .byte "EXPANSAO",0
+00127Cr 1  4E 53 41 4F  
+001280r 1  00           
+001281r 1  52 4F 4D 20  s_main:  .byte "ROM     ",0
+001285r 1  20 20 20 20  
+001289r 1  00           
+00128Ar 1  4E 45 4E 48  s_none:  .byte "NENHUMA ",0
+00128Er 1  55 4D 41 20  
+001292r 1  00           
+001293r 1  4F 4B 20 20  s_ok:    .byte "OK    ",0
+001297r 1  20 20 00     
+00129Ar 1  44 49 46 45  s_diff:  .byte "DIFERE",0
+00129Er 1  52 45 00     
+0012A1r 1  54 4F 44 4F  s_dok:   .byte "TODOS OS MODOS COMO NO ESQUEMA",0
+0012A5r 1  53 20 4F 53  
+0012A9r 1  20 4D 4F 44  
+0012C0r 1  48 41 20 4D  s_dbad:  .byte "HA MODOS DIFERENTES DO ESQUEMA",0
+0012C4r 1  4F 44 4F 53  
+0012C8r 1  20 44 49 46  
+0012DFr 1  4D 41 53 43  s_dblk:  .byte "MASCARA DE BLOCOS DETECTADOS: $",0
+0012E3r 1  41 52 41 20  
+0012E7r 1  44 45 20 42  
+0012FFr 1  42 4C 4F 43  s_dnb:   .byte "BLOCOS A TESTAR: ",0
+001303r 1  4F 53 20 41  
+001307r 1  20 54 45 53  
+001311r 1  41 50 45 52  s_anykey: .byte "APERTE UMA TECLA",0
+001315r 1  54 45 20 55  
+001319r 1  4D 41 20 54  
+001322r 1               
+001322r 1               
+001322r 1               
+001322r 1               ; ============================================================================
+001322r 1               ;  Imagem do outro motor (so na copia A; a B carrega o slot vazio)
+001322r 1               ; ============================================================================
+001322r 1                       .segment "SLOT"
+000000r 1                       .if ROLE = 0
+000000r 1  4C 06 6C 4C          .incbin "memtest_B.bin",0,$1400
+000004r 1  3C 6C 78 D8  
+000008r 1  A2 FF 9A AD  
+001400r 1                       .endif
+001400r 1               
+001400r 1               ; ============================================================================
+001400r 1               ;  Variaveis (area de trabalho, copiada entre as duas copias)
+001400r 1               ; ============================================================================
+001400r 1                       .segment "BSS"
+000000r 1  xx xx xx xx  savebuf:  .res 256
+000004r 1  xx xx xx xx  
+000008r 1  xx xx xx xx  
+000100r 1               vars:
+000100r 1  xx           v_phase:  .res 1
+000101r 1  xx           v_mode:   .res 1
+000102r 1  xx           v_stop:   .res 1
+000103r 1  xx           v_present: .res 1
+000104r 1  xx           v_detmask: .res 1
+000105r 1  xx           v_nblk:   .res 1
+000106r 1  xx xx        v_pass:   .res 2
+000108r 1  xx xx xx     v_err:    .res 3
+00010Br 1  xx xx xx     v_perr:   .res 3
+00010Er 1  xx xx xx     v_passerr: .res 3
+000111r 1  xx           v_dirty:  .res 1
+000112r 1  xx           v_spin:   .res 1
+000113r 1  xx           v_hasprev: .res 1
+000114r 1  xx           v_haserr: .res 1
+000115r 1  xx           v_bdiff:  .res 1
+000116r 1  xx           v_ediff:  .res 1
+000117r 1  xx xx xx xx  v_rerr:   .res 27
+00011Br 1  xx xx xx xx  
+00011Fr 1  xx xx xx xx  
+000132r 1  xx xx xx xx  v_rdiff:  .res 9
+000136r 1  xx xx xx xx  
+00013Ar 1  xx           
+00013Br 1  xx xx xx xx  v_map:    .res 192
+00013Fr 1  xx xx xx xx  
+000143r 1  xx xx xx xx  
+0001FBr 1  xx xx xx xx  l0:       .res 5
+0001FFr 1  xx           
+000200r 1  xx xx xx xx  l1:       .res 5
+000204r 1  xx           
+000205r 1  xx           c_g:      .res 1
+000206r 1  xx           c_page:   .res 1
+000207r 1  xx           c_np:     .res 1
+000208r 1  xx           c_cnt:    .res 1
+000209r 1  xx           c_kind:   .res 1
+00020Ar 1  xx           c_reg:    .res 1
+00020Br 1  xx           c_mapram: .res 1
+00020Cr 1  xx           c_exp:    .res 1
+00020Dr 1  xx           c_blk:    .res 1
+00020Er 1  xx           c_cell:   .res 1
+00020Fr 1  xx           c_bank:   .res 1
+000210r 1  xx           c_bad:    .res 1
+000211r 1  xx           c_p:      .res 1
+000212r 1  xx           tp_kind:  .res 1
+000213r 1  xx           tp_page:  .res 1
+000214r 1  xx           tp_ex:    .res 1
+000215r 1  xx           tp_got:   .res 1
+000216r 1  xx xx        tp_cnt:   .res 2
+000218r 1  xx           tp_flag:  .res 1
+000219r 1  xx           tp_idx:   .res 1
+00021Ar 1  xx           tp_fex:   .res 1
+00021Br 1  xx           tp_fgot:  .res 1
+00021Cr 1  xx           tp_diff:  .res 1
+00021Dr 1  xx           u_x:      .res 1
+00021Er 1  xx           u_y:      .res 1
+00021Fr 1  xx           u_t:      .res 1
+000220r 1  xx           u_n:      .res 1
+000221r 1  xx           u_i:      .res 1
+000222r 1  xx           u_c:      .res 1
+000223r 1  xx           u_s:      .res 1
+000224r 1  xx           u_pd:     .res 1
+000225r 1  xx           u_x2:     .res 1
+000226r 1  xx xx xx     v_dec:    .res 3
+000229r 1  xx xx xx     v_tmp:    .res 3
+00022Cr 1  xx           d_i:      .res 1
+00022Dr 1  xx           d_bad:    .res 1
+00022Er 1  xx           d_t1:     .res 1
+00022Fr 1  xx           d_t2:     .res 1
+000230r 1  xx           d_rd:     .res 1
+000231r 1  xx           d_wr:     .res 1
+000231r 1               
